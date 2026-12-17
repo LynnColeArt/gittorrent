@@ -226,3 +226,9 @@ two machines) is the primary test path.
   <https://git-scm.com/docs/pack-protocol>,
   <https://git-scm.com/docs/http-protocol> (remote-helper context)
 - Zig std crypto (ed25519): `std.crypto.sign.Ed25519`
+
+---
+Note (post-port): the upstream study work tree that produced these
+notes lived at ~/work-trees/gittorrent-study (commit 7b25402) and has
+been removed per the project's workspace hygiene rules; the analysis
+above and the upstream URLs remain the durable record.
