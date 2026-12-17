@@ -28,6 +28,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;
 const bencode = @import("bencode.zig");
+const bep44 = @import("bep44.zig");
 
 pub const node_id_len = 20;
 pub const token_len = 8;
@@ -85,6 +86,8 @@ pub const Config = struct {
     max_lookup_peers: usize = 32,
     /// Token rotation interval (current and previous epoch accepted).
     token_epoch_ms: u64 = 5 * 60 * 1000,
+    /// Bounded storage: mutable (BEP 44) items kept node-side.
+    max_mutable_items: usize = 128,
 };
 
 pub const RpcError = net.Socket.SendError || bencode.EncodeError || Io.UnexpectedError || error{
@@ -102,6 +105,16 @@ const RemoteNode = struct {
 const PeerEntry = struct {
     addr: Addr,
     added_ms: i64,
+};
+
+/// A verified mutable item as stored on our node (BEP 44).
+pub const StoredMutable = struct {
+    /// The 32-byte public key (`k` field); item key = sha1(k).
+    pubkey: [bep44.pubkey_len]u8,
+    seq: u64,
+    /// Owned by the node; at most `bep44.value_max` bytes.
+    v: []u8,
+    sig: [bep44.sig_len]u8,
 };
 
 /// A node that answered `get_peers` and left a reusable announce token.
@@ -151,7 +164,7 @@ const MsgError = error{
     BadPort,
 };
 
-const QueryError = MsgError || bencode.EncodeError;
+const QueryError = MsgError || bencode.EncodeError || bep44.AuthError;
 
 pub const Dht = struct {
     alloc: std.mem.Allocator,
@@ -173,6 +186,7 @@ pub const Dht = struct {
     table: std.ArrayList(RemoteNode) = .empty,
     peers: std.AutoHashMapUnmanaged(NodeId, std.ArrayList(PeerEntry)) = .empty,
     pending: std.AutoHashMapUnmanaged(u16, *Pending) = .empty,
+    mutable: std.AutoHashMapUnmanaged(NodeId, StoredMutable) = .empty,
     tid: u16 = 0,
 
     pub fn init(alloc: std.mem.Allocator, io: Io, bind: net.IpAddress, cfg: Config) !Dht {
@@ -214,6 +228,11 @@ pub const Dht = struct {
         var pit = self.pending.iterator();
         while (pit.next()) |e| self.alloc.destroy(e.value_ptr.*);
         self.pending.deinit(self.alloc);
+        var mit = self.mutable.iterator();
+        while (mit.next()) |e| {
+            if (e.value_ptr.v.len > 0) self.alloc.free(e.value_ptr.v);
+        }
+        self.mutable.deinit(self.alloc);
         self.mu.unlock(self.io);
     }
 
@@ -323,6 +342,10 @@ pub const Dht = struct {
             try appendResponse(arena, &out, tid, r);
         } else if (std.mem.eql(u8, method, "announce_peer")) {
             try self.handleAnnounce(arena, from, args, tid, &out);
+        } else if (std.mem.eql(u8, method, "get")) {
+            try self.handleMutableGet(arena, from, args, tid, &out);
+        } else if (std.mem.eql(u8, method, "put")) {
+            try self.handleMutablePut(arena, from, args, tid, &out);
         } else {
             try appendError(arena, &out, tid, 204, "method unknown");
         }
@@ -717,6 +740,391 @@ pub const Dht = struct {
     /// `steps_back` epoch offsets; 0 is current, 1 the previous.
     fn makeToken(self: *Dht, from: Addr, steps_back: u8) Token {
         return self.tokenForEpoch(from, self.tokenEpochOf() - steps_back);
+    }
+
+    // ------------------------------------------------------------------
+    // Mutable items (BEP 44)
+    // ------------------------------------------------------------------
+
+    /// Server side of `get`: token + nodes as usual, plus the stored
+    /// (and separately re-verifiable) item when we have one for the
+    /// target and it is newer than the requester's known `seq`.
+    fn handleMutableGet(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        from: Addr,
+        args: bencode.Value,
+        tid: []const u8,
+        out: *std.ArrayList(u8),
+    ) QueryError!void {
+        const target = try nodeIdOf(args);
+        const token = self.makeToken(from, 0);
+        const near = try arena.alloc(RemoteNode, self.cfg.response_k);
+        const n = self.closestInto(near, target);
+
+        var kvs: std.ArrayList(bencode.KV) = .empty;
+        try kvs.append(arena, .{ .key = @constCast("id"), .val = .{ .str = try arena.dupe(u8, &self.id) } });
+        try kvs.append(arena, .{ .key = @constCast("token"), .val = .{ .str = try arena.dupe(u8, &token) } });
+        try kvs.append(arena, .{ .key = @constCast("nodes"), .val = .{ .str = try arena.dupe(u8, try compactNodes(arena, near[0..n])) } });
+
+        const known_seq = blk: {
+            const q = dictGet(args, "seq");
+            if (q != null and q.? == .int and q.?.int >= 0) {
+                break :blk @as(u64, @intCast(q.?.int));
+            }
+            break :blk null;
+        };
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (self.mutable.get(target)) |item| {
+                if (known_seq == null or item.seq > known_seq.?) {
+                    try kvs.append(arena, .{ .key = @constCast("k"), .val = .{ .str = try arena.dupe(u8, &item.pubkey) } });
+                    try kvs.append(arena, .{ .key = @constCast("seq"), .val = .{ .int = @intCast(item.seq) } });
+                    try kvs.append(arena, .{ .key = @constCast("sig"), .val = .{ .str = try arena.dupe(u8, &item.sig) } });
+                    try kvs.append(arena, .{ .key = @constCast("v"), .val = .{ .str = try arena.dupe(u8, item.v) } });
+                }
+            }
+        }
+        const r: bencode.Value = .{ .dict = try kvs.toOwnedSlice(arena) };
+        try appendResponse(arena, out, tid, r);
+    }
+
+    /// Server side of `put`: authenticate (sha1(k), signature over
+    /// seq+v) and enforce sequence monotonicity, then store bounded.
+    fn handleMutablePut(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        from: Addr,
+        args: bencode.Value,
+        tid: []const u8,
+        out: *std.ArrayList(u8),
+    ) QueryError!void {
+        _ = from;
+        const k_str = dictStr(args, "k") orelse return error.Malformed;
+        if (k_str.len != bep44.pubkey_len) return error.BadPublicKey;
+        var pubkey: [bep44.pubkey_len]u8 = undefined;
+        @memcpy(&pubkey, k_str);
+
+        const v = dictStr(args, "v") orelse return error.Malformed;
+        if (v.len > bep44.value_max) {
+            try appendError(arena, out, tid, 203, "value too large");
+            return;
+        }
+        const seq_arg = dictGet(args, "seq") orelse return error.Malformed;
+        if (seq_arg != .int or seq_arg.int < 0) return error.Malformed;
+        const seq: u64 = @intCast(seq_arg.int);
+        const sig_str = dictStr(args, "sig") orelse return error.Malformed;
+        if (sig_str.len != bep44.sig_len) return error.BadSignature;
+
+        var scratch: [bep44.value_max + 32]u8 = undefined;
+        bep44.verifySeqValue(&pubkey, seq, v, sig_str[0..bep44.sig_len], &scratch) catch {
+            try appendError(arena, out, tid, 203, "bad signature");
+            return;
+        };
+
+        var key: [20]u8 = undefined;
+        bep44.itemKeyForBytes(&key, &pubkey);
+        const accepted = blk: {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (self.mutable.get(key)) |stored| {
+                if (seq <= stored.seq) break :blk false;
+            }
+            const gop = self.mutable.getOrPut(self.alloc, key) catch break :blk false;
+            if (!gop.found_existing) gop.value_ptr.* = .{ .pubkey = pubkey, .seq = seq, .v = &.{}, .sig = undefined };
+            const stored = gop.value_ptr;
+            if (stored.v.len > 0) self.alloc.free(stored.v);
+            stored.v = self.alloc.dupe(u8, v) catch break :blk false;
+            stored.seq = seq;
+            stored.sig = sig_str[0..bep44.sig_len].*;
+            // Bounded storage: when over budget, drop an arbitrary item;
+            // publishers re-announce.
+            if (self.mutable.count() > self.cfg.max_mutable_items) {
+                var it = self.mutable.iterator();
+                if (it.next()) |victim| {
+                    if (!std.mem.eql(u8, &victim.key_ptr.*, &key)) {
+                        if (victim.value_ptr.v.len > 0) self.alloc.free(victim.value_ptr.v);
+                        _ = self.mutable.remove(victim.key_ptr.*);
+                    }
+                }
+            }
+            break :blk true;
+        };
+        if (!accepted) {
+            try appendError(arena, out, tid, 203, "stale sequence");
+            return;
+        }
+        const r = try pingReply(arena, self.id);
+        try appendResponse(arena, out, tid, r);
+    }
+
+    /// Iterative closest-node walk for arbitrary 20-byte keys, driving
+    /// `find_node` (used for BEP 44 put/get targeting).
+    pub fn lookupClosestNodes(self: *Dht, target: NodeId) RpcError![]Addr {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const Cand = struct {
+            addr: Addr,
+            id: NodeId = [_]u8{0} ** node_id_len,
+            queried: bool = false,
+        };
+        var cands: std.ArrayList(Cand) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(arena);
+
+        {
+            const seed = try arena.alloc(RemoteNode, self.cfg.lookup_alpha * 4);
+            const n = self.closestInto(seed, target);
+            for (seed[0..n]) |node| {
+                if (seen.contains(node.addr.key())) continue;
+                try seen.put(arena, node.addr.key(), {});
+                try cands.append(arena, .{ .addr = node.addr });
+            }
+        }
+
+        var round: usize = 0;
+        while (round < self.cfg.lookup_max_rounds) : (round += 1) {
+            var ids: std.ArrayList(usize) = .empty;
+            for (cands.items, 0..) |c, i| {
+                if (!c.queried) try ids.append(arena, i);
+            }
+            if (ids.items.len == 0) break;
+            const SortUQ = struct {
+                items: []const Cand,
+                target_key: NodeId,
+                fn lessThan(sc: *const @This(), x: usize, y: usize) bool {
+                    const cx = sc.items[x];
+                    const cy = sc.items[y];
+                    const zero: NodeId = [_]u8{0} ** node_id_len;
+                    const kx = !std.mem.eql(u8, &cx.id, &zero);
+                    const ky = !std.mem.eql(u8, &cy.id, &zero);
+                    if (kx != ky) return kx;
+                    return distCmp(sc.target_key, cx.id, cy.id) == .lt;
+                }
+            };
+            const sort_ctx = SortUQ{ .items = cands.items, .target_key = target };
+            std.mem.sort(usize, ids.items, &sort_ctx, SortUQ.lessThan);
+            const batch = @min(self.cfg.lookup_alpha, ids.items.len);
+
+            for (ids.items[0..batch]) |i| {
+                cands.items[i].queried = true;
+                var tgt_kv: [1]bencode.KV = undefined;
+                tgt_kv[0] = .{ .key = @constCast("target"), .val = .{ .str = try arena.dupe(u8, &target) } };
+                const args = try nodeIdArgs(arena, self.id, &tgt_kv);
+                const resp = self.rpcCall(arena, cands.items[i].addr, "find_node", args, self.cfg.rpc_timeout_ms) catch continue;
+                const their_id = nodeIdOf(resp) catch continue;
+                self.insertNode(.{ .id = their_id, .addr = cands.items[i].addr, .last_seen_ms = nowMs(self.io) });
+                cands.items[i].id = their_id;
+                if (dictGet(resp, "nodes")) |nodes_field| {
+                    if (nodes_field == .str) {
+                        const parsed = try parseCompactNodes(arena, nodes_field.str);
+                        for (parsed) |p| {
+                            if (seen.contains(p.addr.key())) continue;
+                            try seen.put(arena, p.addr.key(), {});
+                            try cands.append(arena, .{ .addr = p.addr });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Responsive nodes first (ids are known), distance-ordered,
+        // then unconfirmed candidates as fallbacks.
+        const SortCtx = struct {
+            target_key: NodeId,
+            items: []const Cand,
+            fn lessThan(sc: *const @This(), x: usize, y: usize) bool {
+                return distCmp(sc.target_key, sc.items[x].id, sc.items[y].id) == .lt;
+            }
+        };
+        var known_ids: std.ArrayList(usize) = .empty;
+        var unconfirmed: std.ArrayList(usize) = .empty;
+        for (cands.items, 0..) |c, i| {
+            if (c.queried) {
+                try known_ids.append(arena, i);
+            } else {
+                try unconfirmed.append(arena, i);
+            }
+        }
+        const sctx = SortCtx{ .target_key = target, .items = cands.items };
+        std.mem.sort(usize, known_ids.items, &sctx, SortCtx.lessThan);
+
+        var result: std.ArrayList(Addr) = .empty;
+        const zero_id: NodeId = [_]u8{0} ** node_id_len;
+        for (known_ids.items) |i| {
+            if (result.items.len >= self.cfg.response_k) break;
+            if (cands.items[i].addr.eql(self.self_addr)) continue;
+            if (std.mem.eql(u8, &cands.items[i].id, &zero_id)) continue;
+            try result.append(arena, cands.items[i].addr);
+        }
+        for (unconfirmed.items) |i| {
+            if (result.items.len >= self.cfg.response_k) break;
+            if (cands.items[i].addr.eql(self.self_addr)) continue;
+            try result.append(arena, cands.items[i].addr);
+        }
+        return try self.alloc.dupe(Addr, result.items);
+    }
+
+    /// Builds `{id: <node id>, ...extra}` argument dicts for queries
+    /// that carry extra fields (find_node target, get/put payloads).
+    fn nodeIdArgs(
+        arena: std.mem.Allocator,
+        self_id: NodeId,
+        extra: []const bencode.KV,
+    ) error{OutOfMemory}!bencode.Value {
+        const id_slice = try arena.dupe(u8, &self_id);
+        var kvs: std.ArrayList(bencode.KV) = .empty;
+        try kvs.append(arena, .{ .key = @constCast("id"), .val = .{ .str = id_slice } });
+        try kvs.appendSlice(arena, extra);
+        return .{ .dict = try kvs.toOwnedSlice(arena) };
+    }
+
+    fn dictStrGet(v: bencode.Value, key: []const u8) ?[]const u8 {
+        return dictStr(v, key);
+    }
+    fn putArgs(arena: std.mem.Allocator, kvs: *std.ArrayList(bencode.KV)) error{OutOfMemory}!bencode.Value {
+        return .{ .dict = try kvs.toOwnedSlice(arena) };
+    }
+
+    /// Client side of BEP 44 `put`: stores a signed (k, seq, v, sig)
+    /// item on the closest nodes for sha1(k). Returns how many nodes
+    /// accepted the item.
+    pub fn putItem(
+        self: *Dht,
+        pubkey_bytes: *const [bep44.pubkey_len]u8,
+        seq: u64,
+        v: []const u8,
+        sig: *const [bep44.sig_len]u8,
+    ) RpcError!usize {
+        std.debug.assert(v.len <= bep44.value_max);
+        var target: [20]u8 = undefined;
+        bep44.itemKeyForBytes(&target, pubkey_bytes);
+
+        const addresses = try self.lookupClosestNodes(target);
+        defer self.alloc.free(addresses);
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var kvs: std.ArrayList(bencode.KV) = .empty;
+        try kvs.append(arena, .{ .key = @constCast("id"), .val = .{ .str = try arena.dupe(u8, &self.id) } });
+        try kvs.append(arena, .{ .key = @constCast("v"), .val = .{ .str = try arena.dupe(u8, v) } });
+        try kvs.append(arena, .{ .key = @constCast("k"), .val = .{ .str = try arena.dupe(u8, pubkey_bytes) } });
+        try kvs.append(arena, .{ .key = @constCast("seq"), .val = .{ .int = @intCast(seq) } });
+        try kvs.append(arena, .{ .key = @constCast("sig"), .val = .{ .str = try arena.dupe(u8, sig) } });
+        const args = try putArgs(arena, &kvs);
+
+        var ok: usize = 0;
+        for (addresses) |addr| {
+            const resp = self.rpcCall(arena, addr, "put", args, self.cfg.rpc_timeout_ms) catch continue;
+            const their_id = nodeIdOf(resp) catch continue;
+            self.insertNode(.{ .id = their_id, .addr = addr, .last_seen_ms = nowMs(self.io) });
+            ok += 1;
+        }
+        return ok;
+    }
+
+    /// Client side of BEP 44 `get`: iteratively query nodes for
+    /// `target`, verify every response independently (sha1(k) ==
+    /// target, signature over seq+v), and return the newest verified
+    /// item, or null when none verifies. Caller frees via `bep44.freeItem`.
+    pub fn getItem(self: *Dht, target: *const [20]u8) RpcError!?bep44.VerifiedItem {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var best: ?bep44.VerifiedItem = null;
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(arena);
+
+        // Our own store satisfies the query without a round trip: items
+        // were authenticated on `put`.
+        {
+            self.mu.lockUncancelable(self.io);
+            const local = self.mutable.get(target.*);
+            if (local) |stored| {
+                if (stored.v.len > 0) {
+                    const owned = try self.alloc.dupe(u8, stored.v);
+                    self.mu.unlock(self.io);
+                    return .{ .pubkey = stored.pubkey, .seq = stored.seq, .sig = stored.sig, .v = owned };
+                }
+            }
+            self.mu.unlock(self.io);
+        }
+
+        var candidates: std.ArrayList(Addr) = .empty;
+        {
+            const seed = try arena.alloc(RemoteNode, self.cfg.lookup_alpha * 4);
+            const n0 = self.closestInto(seed, target.*);
+            for (seed[0..n0]) |node| {
+                if (node.addr.eql(self.self_addr)) continue;
+                try seen.put(arena, node.addr.key(), {});
+                try candidates.append(arena, node.addr);
+            }
+        }
+
+        var round: usize = 0;
+        while (round < self.cfg.lookup_max_rounds) : (round += 1) {
+            if (candidates.items.len == 0) break;
+            const batch = @min(self.cfg.lookup_alpha, candidates.items.len);
+            const batch_addrs = try arena.dupe(Addr, candidates.items[0..batch]);
+            candidates.clearRetainingCapacity();
+            for (batch_addrs) |addr| {
+                if (seen.contains(addr.key())) continue;
+                try seen.put(arena, addr.key(), {});
+                var tgt_kv: [2]bencode.KV = undefined;
+                tgt_kv[0] = .{ .key = @constCast("target"), .val = .{ .str = try arena.dupe(u8, &target.*) } };
+                tgt_kv[1] = .{ .key = @constCast("seq"), .val = .{ .int = 0 } };
+                const args = try nodeIdArgs(arena, self.id, &tgt_kv);
+                const resp = self.rpcCall(arena, addr, "get", args, self.cfg.rpc_timeout_ms) catch continue;
+                const their_id = nodeIdOf(resp) catch continue;
+                self.insertNode(.{ .id = their_id, .addr = addr, .last_seen_ms = nowMs(self.io) });
+                if (dictGet(resp, "nodes")) |nodes_field| {
+                    if (nodes_field == .str) {
+                        const parsed = try parseCompactNodes(arena, nodes_field.str);
+                        for (parsed) |p| {
+                            if (p.addr.eql(self.self_addr) or seen.contains(p.addr.key())) continue;
+                            try seen.put(arena, p.addr.key(), {});
+                            try candidates.append(arena, p.addr);
+                        }
+                    }
+                }
+                // Verify independently: k hashes to target, signature
+                // covers seq + v under k.
+                const k_field = dictStrGet(resp, "k") orelse continue;
+                if (k_field.len != bep44.pubkey_len) continue;
+                const v_field = dictStrGet(resp, "v") orelse continue;
+                const seq_field = dictGet(resp, "seq") orelse continue;
+                const sig_field = dictStrGet(resp, "sig") orelse continue;
+                if (seq_field != .int or seq_field.int < 0) continue;
+                if (v_field.len > bep44.value_max or sig_field.len != bep44.sig_len) continue;
+                var key_check: [20]u8 = undefined;
+                bep44.itemKeyForBytes(&key_check, k_field[0..bep44.pubkey_len]);
+                if (!std.mem.eql(u8, &key_check, &target.*)) continue;
+                var scratch: [bep44.value_max + 32]u8 = undefined;
+                bep44.verifySeqValue(
+                    k_field[0..bep44.pubkey_len],
+                    @intCast(seq_field.int),
+                    v_field,
+                    sig_field[0..bep44.sig_len],
+                    &scratch,
+                ) catch continue;
+                const seq_num: u64 = @intCast(seq_field.int);
+                if (best != null and seq_num <= best.?.seq) continue;
+                if (best != null) bep44.freeItem(best.?, self.alloc);
+                best = .{
+                    .pubkey = k_field[0..bep44.pubkey_len].*,
+                    .seq = seq_num,
+                    .sig = sig_field[0..bep44.sig_len].*,
+                    .v = try self.alloc.dupe(u8, v_field),
+                };
+            }
+        }
+        return best;
     }
 
     pub fn verifyToken(self: *Dht, from: Addr, provided: []const u8) bool {

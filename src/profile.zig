@@ -1,0 +1,408 @@
+//! GitTorrent user profiles on BEP 44, sharded under the 1,000-byte
+//! value cap (see src/bep44.zig for the scheme's rationale).
+//!
+//! Shard value shape (bencoded, port-native):
+//!   {shard: <int>, repositories: {<repo>: {<ref>: <40-char hex sha>}},
+//!    next: <40-char hex of the next shard's item key, optional>}
+//!
+//! The chain starts at shard 0 (`sha1(HKDF-derived pubkey 0)`). Every
+//! shard is independently signed with its derived key, so tampering a
+//! shard breaks the chain at that point. Sequence numbers come from a
+//! `SeqStore`, which persists them so a restart publishes with a
+//! strictly greater `seq` (BEP 44 rejects otherwise).
+
+const std = @import("std");
+const bencode = @import("bencode.zig");
+const dht_mod = @import("dht.zig");
+const bep44 = @import("bep44.zig");
+
+const hex_len = 40;
+
+pub const RefEntry = struct {
+    name: []const u8,
+    /// 40 lowercase hex chars, as upstream's profiles spell them.
+    sha_hex: []const u8,
+};
+
+pub const RepoEntry = struct {
+    name: []const u8,
+    refs: []const RefEntry,
+};
+
+pub const PublishResult = struct {
+    /// Item key of shard 0 (the "user key" in gittorrent:// URLs).
+    root_key: [20]u8,
+    /// Item keys of all shards, in order (owned by caller).
+    shard_keys: [][20]u8,
+    /// Sequence numbers used per shard (owned by caller).
+    seqs: []u64,
+};
+
+pub const Error = bep44.AuthError || dht_mod.RpcError || error{
+    EmptyProfile,
+    ProfileTooLarge,
+    CorruptPeerValue,
+};
+
+// ---------------------------------------------------------------------------
+// Sequence numbers, persisted
+// ---------------------------------------------------------------------------
+
+/// Persisted sequence numbers per mutable-item key. File format: one
+/// `<40-hex item key> <seq>` pair per line. The store only ever hands
+/// out numbers strictly greater than what it has seen for a key.
+pub const SeqStore = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    map: std.AutoHashMapUnmanaged([20]u8, u64) = .empty,
+
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, path: []const u8) SeqStore {
+        return .{ .alloc = alloc, .io = io, .path = path };
+    }
+
+    /// Loads `<hexkey> <seq>` lines; format errors skip lines.
+    pub fn load(self: *SeqStore) !void {
+        const fs = std.Io.Dir.cwd();
+        const file = fs.openFile(self.io, self.path, .{ .mode = .read_only }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer file.close(self.io);
+        var buf: [4096]u8 = undefined;
+        var reader = file.reader(self.io, &buf);
+        while (true) {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => return,
+                error.StreamTooLong => continue,
+                else => return err,
+            };
+            const trimmed = std.mem.trim(u8, line, " \r\t\n");
+            if (trimmed.len < 42) continue;
+            var key_buf: [20]u8 = undefined;
+            const hex = trimmed[0..40];
+            for (hex, 0..) |c, i| {
+                const d = hexDigit(c) orelse continue;
+                if (i % 2 == 0) {
+                    key_buf[i / 2] = d << 4;
+                } else {
+                    key_buf[i / 2] |= d;
+                }
+            }
+            const seq = std.fmt.parseInt(u64, std.mem.trim(u8, trimmed[41..], " \r\t\n"), 10) catch continue;
+            try self.map.put(self.alloc, key_buf, seq);
+        }
+    }
+
+    /// Next sequence for `key`: strictly greater than any number seen
+    /// for it (loaded from disk or recorded in this process).
+    pub fn nextSeq(self: *SeqStore, key: *const [20]u8) u64 {
+        return (self.map.get(key.*) orelse 0) + 1;
+    }
+
+    /// Records that `seq` was used for `key` and persists the store.
+    pub fn record(self: *SeqStore, key: *const [20]u8, seq: u64) !void {
+        try self.map.put(self.alloc, key.*, seq);
+        const fs = std.Io.Dir.cwd();
+        const file = try fs.createFile(self.io, self.path, .{ .truncate = true });
+        defer file.close(self.io);
+        var out_buf: [4096]u8 = undefined;
+        var writer = file.writer(self.io, &out_buf);
+        var it = self.map.iterator();
+        var line_buf: [80]u8 = undefined;
+        while (it.next()) |e| {
+            var hex: [40]u8 = undefined;
+            encodeHex(&hex, e.key_ptr);
+            const line = std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ hex, e.value_ptr.* }) catch continue;
+            try writer.interface.writeAll(line);
+        }
+        try writer.interface.flush();
+    }
+};
+
+fn hexDigit(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        else => null,
+    };
+}
+
+fn encodeHex(out: *[40]u8, raw: *const [20]u8) void {
+    const digits = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0xf];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publishing and fetching sharded profiles
+// ---------------------------------------------------------------------------
+
+/// Encodes one repositories page as `{shard: i, repositories: {...},
+/// next: <hex or omitted>}`.
+fn encodeShardValue(
+    arena: std.mem.Allocator,
+    shard_index: u32,
+    next_hex: ?*const [hex_len]u8,
+    page: []const bencode.KV,
+) bencode.EncodeError!bencode.Value {
+    const shard_key = @constCast("shard");
+    const repos_key = @constCast("repositories");
+    var kvs: std.ArrayList(bencode.KV) = .empty;
+    try kvs.append(arena, .{ .key = shard_key, .val = .{ .int = shard_index } });
+    try kvs.append(arena, .{ .key = repos_key, .val = .{ .dict = try arena.dupe(bencode.KV, page) } });
+    if (next_hex) |n| {
+        try kvs.append(arena, .{ .key = @constCast("next"), .val = .{ .str = try arena.dupe(u8, n) } });
+    }
+    return .{ .dict = try kvs.toOwnedSlice(arena) };
+}
+
+/// Publishes `repos` as a sharded, signed profile chain.
+/// Sequence numbers come from `seqs`; `seqs[i]` must be ≥ 1.
+pub fn publishProfile(
+    node: *dht_mod.Dht,
+    identity: *const bep44.Identity,
+    allocator: std.mem.Allocator,
+    repos: []const RepoEntry,
+    next_seq: *const fn (key: *const [20]u8, ctx: ?*anyopaque) u64,
+    seq_ctx: ?*anyopaque,
+    record_seq: *const fn (key: *const [20]u8, seq: u64, ctx: ?*anyopaque) void,
+) Error!PublishResult {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Build per-repo bencode entries, then pack pages under the cap.
+    var entries: std.ArrayList(bencode.KV) = .empty;
+    for (repos) |repo| {
+        var refs: std.ArrayList(bencode.KV) = .empty;
+        for (repo.refs) |ref| {
+            if (ref.sha_hex.len != hex_len) return error.CorruptPeerValue;
+            try refs.append(arena, .{
+                .key = try arena.dupe(u8, ref.name),
+                .val = .{ .str = try arena.dupe(u8, ref.sha_hex) },
+            });
+        }
+        try entries.append(arena, .{
+            .key = try arena.dupe(u8, repo.name),
+            .val = .{ .dict = try refs.toOwnedSlice(arena) },
+        });
+    }
+    if (entries.items.len == 0) return error.EmptyProfile;
+
+    var pages: std.ArrayList([]bencode.KV) = .empty;
+    var start: usize = 0;
+    while (start < entries.items.len) {
+        var end = start;
+        while (end < entries.items.len) {
+            end += 1;
+            const page_val = try encodeShardValue(arena, 0, null, entries.items[start..end]);
+            const bytes = try bencode.encode(arena, page_val, false);
+            if (bytes.len > bep44.shard_value_max) {
+                end -= 1;
+                // One entry alone must not exceed the cap.
+                if (end == start) return error.ProfileTooLarge;
+                break;
+            }
+        }
+        try pages.append(arena, entries.items[start..end]);
+        start = end;
+    }
+    if (pages.items.len >= 50) return error.ProfileTooLarge; // bounded chain
+
+    const shard_keys_out = try allocator.alloc([20]u8, pages.items.len);
+    errdefer allocator.free(shard_keys_out);
+    const seqs_out = try allocator.alloc(u64, pages.items.len);
+    errdefer allocator.free(seqs_out);
+
+    for (pages.items, 0..) |page, i| {
+        var next_hex: ?[hex_len]u8 = null;
+        if (i + 1 < pages.items.len) {
+            const next_k: [20]u8 = identity.shardItemKey(@intCast(i + 1));
+            var hex: [hex_len]u8 = undefined;
+            encodeHex(&hex, &next_k);
+            next_hex = hex;
+        }
+        const value = try encodeShardValue(arena, @intCast(i), if (next_hex) |n| &n else null, page);
+
+        const shard: u32 = @intCast(i);
+        const bytes = try bencode.encode(arena, value, false);
+        if (bytes.len > bep44.value_max) return error.ProfileTooLarge;
+
+        const key: [20]u8 = identity.shardItemKey(shard);
+        const seq = next_seq(&key, seq_ctx);
+        if (seq == 0) return error.SequenceNotAdvancing;
+        const sig = try identity.signShard(shard, seq, bytes);
+
+        const accepted = try node.putItem(&identity.shardPubBytes(shard), seq, bytes, &sig);
+        if (accepted == 0) return error.CorruptPeerValue;
+
+        record_seq(&key, seq, seq_ctx);
+        shard_keys_out[i] = key;
+        seqs_out[i] = seq;
+    }
+
+    return .{ .root_key = shard_keys_out[0], .shard_keys = shard_keys_out, .seqs = seqs_out };
+}
+
+/// Fetches a sharded profile starting at the shard-0 item key,
+/// verifying every shard's signature, and concatenating the
+/// `repositories` maps. `max_pages` bounds the chain walk.
+pub fn fetchProfile(
+    node: *dht_mod.Dht,
+    allocator: std.mem.Allocator,
+    root_key: *const [20]u8,
+    max_pages: usize,
+) ![]bencode.KV {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var merged: std.ArrayList(bencode.KV) = .empty;
+    var key: [20]u8 = root_key.*;
+    var page: usize = 0;
+    while (page < max_pages) : (page += 1) {
+        const item = (try node.getItem(&key)) orelse break;
+        defer bep44.freeItem(item, allocator);
+
+        const parsed = bencode.decode(arena, item.v) catch break;
+        const shard_val = dictGet(parsed, "shard") orelse break;
+        if (shard_val != .int or shard_val.int != page) break;
+        const repos = dictGet(parsed, "repositories") orelse break;
+        if (repos != .dict) break;
+        // Merge: earlier pages win on duplicate repo names.
+        for (repos.dict) |kv| {
+            var known = false;
+            for (merged.items) |have| {
+                if (std.mem.eql(u8, have.key, kv.key)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) try merged.append(arena, kv);
+        }
+        const next_field = dictGet(parsed, "next") orelse break;
+        if (next_field != .str or next_field.str.len != hex_len) break;
+        for (next_field.str, 0..) |c, i| {
+            const d = hexDigit(c) orelse return error.CorruptPeerValue;
+            if (i % 2 == 0) {
+                key[i / 2] = d << 4;
+            } else {
+                key[i / 2] |= d;
+            }
+        }
+    }
+    return try allocator.dupe(bencode.KV, merged.items);
+}
+
+fn dictGet(v: bencode.Value, key: []const u8) ?bencode.Value {
+    if (v != .dict) return null;
+    for (v.dict) |kv| {
+        if (std.mem.eql(u8, kv.key, key)) return kv.val;
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const Helper = struct {
+    store: *SeqStore,
+
+    fn nextSeq(key: *const [20]u8, ctx: ?*anyopaque) u64 {
+        const self: *SeqStore = @ptrCast(@alignCast(ctx.?));
+        return self.nextSeq(key);
+    }
+
+    fn record(key: *const [20]u8, seq: u64, ctx: ?*anyopaque) void {
+        const self: *SeqStore = @ptrCast(@alignCast(ctx.?));
+        self.record(key, seq) catch {};
+    }
+};
+
+fn cleanup(path: [*:0]const u8) void {
+    std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+}
+
+test "two nodes: sharded profile publish, fetch, and seq persistence" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    const net = std.Io.net;
+
+    var node_a = try dht_mod.Dht.init(
+        alloc,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .rpc_timeout_ms = 500, .recv_drain_ms = 100, .rpc_poll_ms = 4 },
+    );
+    defer node_a.deinit();
+    var node_b = try dht_mod.Dht.init(
+        alloc,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .rpc_timeout_ms = 500, .recv_drain_ms = 100, .rpc_poll_ms = 4 },
+    );
+    defer node_b.deinit();
+    try node_a.start();
+    try node_b.start();
+
+    const b_addr = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = node_b.self_addr.port };
+    try testing.expectEqual(@as(usize, 1), try node_a.bootstrap(&[_]dht_mod.Addr{b_addr}));
+
+    // A profile that cannot fit in one 1000-byte item: 60 repos.
+    var repos: [60]RepoEntry = undefined;
+    var name_bufs: [60][12]u8 = undefined;
+    var refs_bufs: [60][2]RefEntry = undefined;
+    var sha_bufs: [60][2][40]u8 = undefined;
+    for (0..60) |i| {
+        name_bufs[i] = undefined;
+        const name = try std.fmt.bufPrint(&name_bufs[i], "repo-{d:0>3}", .{i});
+        sha_bufs[i][0] = [_]u8{0} ** 40;
+        sha_bufs[i][1] = [_]u8{1} ** 40;
+        refs_bufs[i] = [_]RefEntry{
+            .{ .name = "heads/master", .sha_hex = &sha_bufs[i][0] },
+            .{ .name = "refs/tags/v1", .sha_hex = &sha_bufs[i][1] },
+        };
+        repos[i] = .{ .name = name, .refs = &refs_bufs[i] };
+    }
+
+    const identity = bep44.Identity{ .master_seed = [_]u8{42} ** 32 };
+    var store = SeqStore.init(alloc, io, "tmp-m4-seqs.txt");
+    defer store.map.deinit(alloc);
+
+    const result = try publishProfile(
+        &node_a,
+        &identity,
+        alloc,
+        &repos,
+        &Helper.nextSeq,
+        @ptrCast(&store),
+        &Helper.record,
+    );
+    defer {
+        alloc.free(result.shard_keys);
+        alloc.free(result.seqs);
+    }
+    try testing.expect(result.seqs.len > 1); // genuinely sharded
+
+    // The fetcher resolves the chain and sees all repos in order.
+    const merged = try fetchProfile(&node_b, alloc, &result.root_key, 50);
+    defer alloc.free(merged);
+    try testing.expectEqual(@as(usize, 60), merged.len);
+
+    // Sequence persistence: a fresh store reading the same file must
+    // hand out strictly greater sequences (BEP 44 monotonicity across
+    // restarts).
+    var store2 = SeqStore.init(alloc, io, "tmp-m4-seqs.txt");
+    defer store2.map.deinit(alloc);
+    try store2.load();
+    try testing.expect(store2.nextSeq(&result.root_key) >= result.seqs[0] + 1);
+
+    const fs = std.Io.Dir.cwd();
+    fs.deleteTree(io, "tmp-m4-seqs.txt") catch {};
+}

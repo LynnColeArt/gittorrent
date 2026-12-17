@@ -8,8 +8,12 @@
 
 pub const bencode = @import("bencode.zig");
 pub const dht = @import("dht.zig");
+pub const bep44 = @import("bep44.zig");
+pub const profile = @import("profile.zig");
 
 test {
     _ = bencode;
     _ = dht;
+    _ = bep44;
+    _ = profile;
 }
