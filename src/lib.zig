@@ -11,6 +11,7 @@ pub const dht = @import("dht.zig");
 pub const bep44 = @import("bep44.zig");
 pub const profile = @import("profile.zig");
 pub const packdriver = @import("packdriver.zig");
+pub const metainfo = @import("metainfo.zig");
 pub const daemon = @import("daemon.zig");
 pub const helper = @import("helper.zig");
 
@@ -21,5 +22,6 @@ test {
     _ = profile;
     _ = packdriver;
     _ = daemon;
+    _ = metainfo;
     _ = helper;
 }
