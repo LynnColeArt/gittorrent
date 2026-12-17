@@ -26,10 +26,10 @@ BitTorrent parts:
 4. Git's **remote-helper interface** lets stock `git clone
    gittorrent://…` work with no git patches: the helper implements
    `capabilities` / `list` / `fetch` over stdin/stdout.
-5. A **Bitcoin OP_RETURN username registry** was designed to map
-   `@username!key` to profile keys. It exists only in the README;
-   no code for it ships in the repo, and it is out of scope for the
-   port.
+5. A **username registry** was described in the upstream README
+   (`@username!key` via Bitcoin OP_RETURN) but no code for it ships in
+   the repo, and the port excludes it entirely — no Bitcoin anything.
+   The supported URL forms are user-key and `git://` passthrough.
 
 ## 2. Repository anatomy (the entire upstream code base is 520 lines of JS)
 
@@ -98,8 +98,9 @@ The real machinery lives in npm dependencies, not in this repo:
    - `gittorrent://<host>/<repo>`: rewritten to `git://` and resolved
      with a real `git ls-remote` — a "CDN mode" where only object
      transport is decentralized.
-   - `gittorrent://<username>`: needs the (unimplemented) Bitcoin
-     registry.
+   - `gittorrent://<username>`: not supported — upstream's
+     blockchain-based registry was never built and this port will not
+     build a replacement.
 3. For each requested SHA the helper:
    - pretends the SHA is an infohash
      (`magnet:?xt=urn:btih:<sha>` is parsed just to hex-decode it;
@@ -189,7 +190,8 @@ final `ACK…continue`), then pipe raw stdout as the pack stream.
 6. **BEP 44 `seq` is monotonic** (fixes upstream quirk #2), signature
    covers `bencode(seq) ++ bencode(v)` per BEP 44, and verification
    happens on `get`.
-7. **No Bitcoin registry.** Documented upstream-only vaporware.
+7. **No Bitcoin anything.** The registry was upstream design prose
+   only; this port implements and will implement none of it.
 
 ### Bootstrap reality check
 

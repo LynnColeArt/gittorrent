@@ -97,7 +97,7 @@ mapped to a disposition. Items land in the milestone that fits them.
 
 ## Explicit non-goals
 
-Upstream's Bitcoin username registry, WebRTC transports, native
+Username registries of any kind (Bitcoin or otherwise), WebRTC transports, native
 packfile reading (nice-to-have later), interoperating with the
 long-dead 2015 bootstrap servers, and *any* private-repo behavior in
 the compat layer (that is native-protocol territory; this port's rule

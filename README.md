@@ -23,7 +23,6 @@ works through git's remote-helper mechanism.
 | daemon                     | `gittorrentd`                              | done (`src/daemon.zig`, M5)                |
 | git remote helper          | `git-remote-gittorrent`                    | done (`src/helper.zig`, M5)                |
 | git plumbing glue          | subprocess `git ls-remote`/`index-pack`    | done (`src/packdriver.zig`, M5)            |
-| username registry          | Bitcoin OP_RETURN (described, unimplemented upstream) | out of scope                     |
 
 ## Build
 
@@ -51,8 +50,9 @@ zig build bench    # baseline benchmarks (docs/BENCHMARKS.md)
 - Early milestones stream a packfile over the negotiated peer
   connection; the full BitTorrent piece engine lands in M6. The
   `ask`/`sendTorrent` exchange shape matches upstream either way.
-- The Bitcoin username registry was never actually implemented
-  upstream and is deliberately out of scope here.
+- **No Bitcoin anything.** Username registries are not part of this
+  port; the supported URL forms are `gittorrent://<user-key>/<repo>`
+  (the signed BEP 44 profile key) and the plain `git://` passthrough.
 
 ## License
 
