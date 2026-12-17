@@ -1,60 +1,210 @@
-# gittorrent-zig
+<div align="center">
 
-A native Zig port of [GitTorrent](http://gittorrent.org) — "the
-decentralization of GitHub" — originally implemented by Chris Ball in
-JavaScript ([cjb/GitTorrent](https://github.com/cjb/GitTorrent), MIT).
+# GitTorrent
 
-GitTorrent is a peer-to-peer network of git repositories: commits are
-announced on the BitTorrent mainline DHT under their git SHA-1, peers
-discover each other through that DHT, and packfiles travel the
-BitTorrent peer wire. A plain `git clone` of a `gittorrent://…` URL
-works through git's remote-helper mechanism.
+**Peer-to-peer Git. Commit SHAs ride the BitTorrent DHT; packfiles travel as real torrents; `git clone` just works.**
 
-## Status
+A native Zig implementation of [cjb/GitTorrent](https://github.com/cjb/GitTorrent) — "the decentralization of GitHub."
 
-| Component                  | Upstream (JS)                              | Zig port                                   |
-| -------------------------- | ------------------------------------------ | ------------------------------------------ |
-| bencode                    | transitive npm deps                        | done, fuzz + differential vectors (M1)     |
-| CLI                        | two node scripts                           | done (`src/main.zig`)                      |
-| DHT core (BEP-5 KRPC)      | `bittorrent-dht` (cjb `dht-store` fork)    | done, two-node integration (M2)            |
-| mutable profile store      | `dht-store` + `elliptic` (ed25519)         | done, sharded + persisted seq (M4)         |
-| peer wire + `ut_gittorrent`| `bittorrent-protocol`, `bittorrent-swarm`  | done (`src/wire.zig`, M3)                  |
-| packfile transfer          | `webtorrent` piece engine                  | done — sha1-verified piece engine + metainfo (M6); direct stream kept as fallback |
-| daemon                     | `gittorrentd`                              | done (`src/daemon.zig`, M5)                |
-| git remote helper          | `git-remote-gittorrent`                    | done (`src/helper.zig`, M5)                |
-| git plumbing glue          | subprocess `git ls-remote`/`index-pack`    | done (`src/packdriver.zig`, M5)            |
+`zig build test` · 24 tests · `zig build e2e` · real `git clone gittorrent://…` · tagged [`v0.1.0`](../../releases/tag/v0.1.0)
 
-## Build
+</div>
 
-Requires Zig 0.16.0.
+---
 
+## Why this exists
+
+In 2015, [Chris Ball](https://printf.net) described [GitTorrent](http://gittorrent.org):
+a Git repository whose commits are announced on the BitTorrent mainline DHT,
+where peers discover each other by commit SHA and trade packfiles over the
+peer wire — no server, no database anywhere in the loop. His proof of concept
+shipped as ~520 lines of JavaScript and stopped at a protocol sketch.
+
+This project is the native re-implementation: a small Zig networking core
+(mainline DHT, BEP 44 signed items, peer wire, sha1-verified piece engine)
+plus the two upstream-compatible binaries so an ordinary `git clone` works —
+with nothing central anywhere in the loop.
+
+```text
+git clone gittorrent://<40-char-user-key>/<repo>
 ```
-zig build          # builds gt + gittorrentd + git-remote-gittorrent
-zig build test     # runs unit tests (24, incl. two-node DHT/wire integrations)
-zig build e2e      # real daemon + real `git clone gittorrent://...`
-zig build bench    # baseline benchmarks (docs/BENCHMARKS.md)
+
+## How a clone works
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Git as git
+    participant H as git-remote-gittorrent
+    participant D as gittorrentd (seeder)
+    participant DHT as BitTorrent DHT
+
+    Git->>H: gittorrent://user-key/repo
+    H->>DHT: bootstrap + BEP 44 get (profile)
+    DHT-->>H: signed profile: refs for repo
+    H-->>Git: list (sha, refs/...)
+    Git->>H: fetch sha
+    H->>DHT: get_peers(commit-sha)
+    DHT-->>H: seeder address
+    H->>D: BitTorrent handshake (infohash = commit sha)
+    H->>D: ut_gittorrent ask(sha)
+    D-->>H: sendTorrent(pack-infohash)
+    note over H,D: discovery channel closes (upstream semantics)
+    H->>D: new conn: handshake(pack-infohash) + requestMeta
+    D-->>H: torrentMeta (metainfo)
+    loop per piece (16 KiB)
+        H->>D: request(index, begin, len)
+        D-->>H: piece(data)
+        H->>H: sha1 verify vs metainfo
+    end
+    H->>H: git index-pack (in GIT_DIR)
+    H-->>Git: refs updated; checkout proceeds
 ```
+
+## What's in the box
+
+```mermaid
+flowchart LR
+    subgraph binaries ["shipped binaries"]
+        D2["gittorrentd"]
+        R2["git-remote-gittorrent"]
+    end
+    subgraph core ["gittorrent library core"]
+        BC[bencode] --> DHT[dht: BEP-5 KRPC + BEP-44 items]
+        DHT --> W[wire: BEP-3/10 + ut_gittorrent]
+        ME[metainfo] --> W
+        PD[packdriver: git plumbing] --> D2
+        W --> D2
+        W --> R2
+        PR[profile: sharded signed items] --> DHT
+        PR --> R2
+        HLP[helper: git v1 dialect] --> R2
+    end
+    subgraph git ["git itself"]
+        IPOBJ["objects + refs"]
+    end
+    PD <--> IPOBJ
+```
+
+- **DHT core** — BEP 5 KRPC over UDP (ping/find_node/get_peers/announce_peer),
+  rotating response tokens, bounded routing table, iterative lookups.
+- **BEP 44** — ed25519-signed mutable items over the exact `3:seqi…e1:v…`
+  string, sequence monotonicity, persisted across restarts.
+- **Profiles** — HKDF-sharded keypairs with `next` continuation chains, so a
+  profile of any size fits the 1,000-byte mutable-item cap that upstream
+  simply refused to handle.
+- **Peer wire** — BEP 3/10 handshake/framing plus upstream's actual
+  `ut_gittorrent` extension shapes (we read the npm source, not just the README).
+- **Piece engine** — single-file metainfo with a content-derived infohash,
+  per-piece sha1 verified *before* acceptance, final pack verified by
+  `git index-pack --verify`.
+- **Git bridge** — `git ls-remote`, `git pack-objects --stdout --revs`,
+  `git index-pack`: git stays the authority on object identity and validity.
+
+## The thought process
+
+We (Lynn + a coding agent) chose an unusual discipline for a port: study first,
+then climb the stack a milestone at a time, with a failing-fast harness at
+every step. The milestones, and what each unlocked:
+
+| # | What | The unlock |
+| --- | --- | --- |
+| M1 | bencode, with differential golden vectors + fuzzing | the wire grammar, provably right (the vectors caught a bug in our own *reference* encoder) |
+| M2 | DHT node (BEP 5) | two in-process nodes bootstrapping over real UDP |
+| M3 | peer wire + `ut_gittorrent` | the rendezvous swarm speaks upstream's dialect |
+| M5 | daemon + git remote helper | **`git clone` works end to end** — including the export-ok privacy guarantee (unlisted repos never announce; the clone of one fails) |
+| M4 | BEP 44 + sharded profiles | profiles of any size, signed, restart-safe sequences |
+| M6 | metainfo + piece engine | packs travel as *real* content-addressed torrents |
+| M7 | hardening | write deadlines, man pages, release pipeline |
+
+The integration tests run real transports (two nodes, real UDP/TCP on
+localhost) — no mocked loops. That discipline caught every bug that mattered,
+including three field-name confusions in KRPC, a stack-aliased I/O buffer in
+a value-returned connection, pointers into freed item buffers, and a deadlock
+that turned out to reveal *upstream's own* semantic: the discovery channel
+closes after `sendTorrent`, or the seeder's accept loop and the fetcher's
+torrent connection deadlock.
+
+Deliberate divergences (documented in
+[docs/STUDY.md](docs/STUDY.md)): TCP/UDP transports instead of WebRTC; and
+**no Bitcoin anything** — upstream's username registry was README prose
+only, and this project will not build any replacement. Supported URL forms
+are `gittorrent://<user-key>/<repo>` and plain `git://` passthrough.
+
+## Hubnot integration (the destination)
+
+[Hubnot](https://github.com/LynnColeArt/hubnot) distributes collaboration —
+signed issues, proposals, reviews, governance, CI runs — as append-only
+ed25519-signed git histories under `refs/hn/*`. Its *entire* external
+transport protocol is `git push/fetch --atomic` against an ordinary remote.
+
+The gittorrent core slots into that seam directly: a `gittorrent://` remote
+carries both code and collaboration facts, and the DHT replaces the forge as
+the discovery layer.
+
+```mermaid
+flowchart TD
+    A["Hubnot: signed facts under refs/hn/*"] -->|"git push/fetch (the whole protocol)"| B["remote"]
+    B -->|"today: github/gitlab/gitea/…"| G["forge"]
+    B -->|"integration: gittorrent://"| GT["gittorrentd peers"]
+    GT -->|"DHT discovery + piece-engine transfer"| P2["peers"]
+```
+
+Roadmap (feasibility researched in [docs/HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md)):
+
+1. **T0 — hours.** Profiles advertise `refs/hn/*`; the helper fetch path works
+   for Hubnot flows through plain git.
+2. **T1 — the interesting one.** Each actor's device seeds its own repository
+   and facts; the actor's ed25519 identity keys its BEP 44 profile. Facts
+   become discoverable *by actor*, not by forge URL.
+3. **T2 — the honest gap.** A write/publish side (Hubnot's `sync` is
+   bidirectional; upstream GitTorrent never built one). Publication
+   snapshots, a Hubnot concept, are the natural unit.
+
+## Build, test, verify
+
+Requires Zig 0.16.0 and Git 2.x.
+
+```sh
+zig build                # gt, gittorrentd, git-remote-gittorrent
+zig build test          # 24 unit + integration tests
+zig build e2e           # real daemon, real git clone, privacy check
+zig build bench         # binary sizes, startup, idle RSS
+zig build release       # ReleaseFast binaries -> zig-out/release
+```
+
+Baseline numbers (`docs/BENCHMARKS.md`): ReleaseFast `gittorrentd` ≈ 6.4 MB,
+startup-to-serving ≈ 25 ms, idle RSS ≈ 1.6 MB, 2 threads at idle.
+
+## Serving a repository
+
+```sh
+cd my-repo && touch .git/git-daemon-export-ok   # explicit opt-in: nothing announces without it
+GT_ROOT="$HOME/repos" gittorrentd              # prints: dht-port, user-key, serving
+# cloners:
+GT_BOOTSTRAP="127.0.0.1:<dht-port>" git clone gittorrent://<user-key> <repo>
+```
+
+Privacy is opt-in by construction: a repository without the export marker is
+never announced, and a clone of it fails — enforced by the e2e suite.
+
+## Status & limits
+
+Experimental protocol, not a stable or hardened multi-tenant system.
+Currently fetch-only (push is the first real roadmap item — see Hubnot notes).
+Visibility research for listed / unlisted / private repositories — capability
+keys, sealed payloads, recipient keyrings — is designed in
+[docs/TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md).
 
 ## Docs
 
-- `docs/STUDY.md` — analysis of the original cjb/GitTorrent @
-  `7b25402100059692b7161f05a8a23e872bf1f3dc` (2015-09-25): protocol
-  walkthrough, dependency mapping, observed bugs, and the Zig design.
-- `docs/PLAN.md` — milestone plan with acceptance criteria.
-
-## Known divergences from upstream
-
-- Transports are native TCP (peer wire) and UDP (DHT); upstream also
-  had Node's uTP and WebRTC paths. Wire protocols (BEP 3/5/10/44) are
-  kept faithful.
-- Early milestones stream a packfile over the negotiated peer
-  connection; the full BitTorrent piece engine lands in M6. The
-  `ask`/`sendTorrent` exchange shape matches upstream either way.
-- **No Bitcoin anything.** Username registries are not part of this
-  port; the supported URL forms are `gittorrent://<user-key>/<repo>`
-  (the signed BEP 44 profile key) and the plain `git://` passthrough.
+[STUDY.md](docs/STUDY.md) — the upstream protocol autopsy and port design ·
+[PLAN.md](docs/PLAN.md) — milestones with acceptance criteria ·
+[HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md) — feasibility research ·
+[TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md) — the universe of projects ·
+[BENCHMARKS.md](docs/BENCHMARKS.md) — baselines · [e2e.sh](e2e.sh) — the acceptance harness.
 
 ## License
 
-MIT — see `LICENSE`. This is a port of MIT-licensed upstream work;
-Chris Ball's upstream copyright is retained alongside this port's.
+MIT. © 2015 Chris Ball (original GitTorrent); © 2026 the gittorrent-zig
+authors. See [LICENSE](LICENSE).
