@@ -1,0 +1,1145 @@
+//! BitTorrent mainline DHT node (BEP 5) — the rendezvous layer of the
+//! GitTorrent protocol. Zig counterpart of upstream's `bittorrent-dht`
+//! (cjb's `dht-store` fork) and the DHT halves of `gittorrentd` and
+//! `git-remote-gittorrent` (docs/STUDY.md section 3).
+//!
+//! GitTorrent advertises git commit SHA-1s as BitTorrent infohashes:
+//! seeders `announce_peer` under the 20-byte commit hash with their
+//! peer-wire port, fetchers `get_peers` for it, and packfiles travel
+//! over the negotiated address/port.
+//!
+//! Implemented here per BEP 5:
+//!   - KRPC over UDP: `ping`, `find_node`, `get_peers` (token issued),
+//!     `announce_peer` (token validated), canonical error codes
+//!   - per-request transaction ids with timeouts; one socket, one
+//!     receive thread per node
+//!   - a bounded routing table with xor-distance nearest queries
+//!   - an iterative lookup for `get_peers` / `announce_peer`
+//!   - rotating response tokens (sha1 over secret + epoch + address)
+//!
+//! Scope notes (deliberate, tracked in docs/PLAN.md):
+//!   - IPv4 only; compact IPv6 nodes/peers arrive with M6.
+//!   - BEP 44 (mutable items for the signed user profile) is M4 and
+//!     extends, not replaces, this message layer.
+//!   - The routing table is a bounded list, not a bucket tree;
+//!     GitTorrent working sets are small and this stays readable.
+
+const std = @import("std");
+const Io = std.Io;
+const net = std.Io.net;
+const bencode = @import("bencode.zig");
+
+pub const node_id_len = 20;
+pub const token_len = 8;
+pub const compact_node_len = node_id_len + 4 + 2;
+pub const compact_peer_len = 4 + 2;
+
+/// A 20-byte identifier: a DHT node id, or — in GitTorrent's usage —
+/// a git commit SHA-1 acting as an infohash.
+pub const NodeId = [node_id_len]u8;
+
+/// A response token (BEP 5): an opaque stamp handed out with
+/// `get_peers` and required back with `announce_peer`.
+pub const Token = [token_len]u8;
+
+pub const Addr = struct {
+    ip: [4]u8,
+    port: u16,
+
+    pub fn eql(a: Addr, b: Addr) bool {
+        return a.port == b.port and std.mem.eql(u8, &a.ip, &b.ip);
+    }
+
+    /// Hashable identity for dedup sets.
+    pub fn key(a: Addr) u64 {
+        const be_ip = std.mem.readInt(u32, &a.ip, .big);
+        return (@as(u64, be_ip) << 16) | a.port;
+    }
+};
+
+pub fn addrFromIp4(ip4: net.Ip4Address) Addr {
+    return .{ .ip = ip4.bytes, .port = ip4.port };
+}
+
+pub const Config = struct {
+    /// How long the receive loop parks between polling exits.
+    recv_drain_ms: u64 = 250,
+    /// Client-side deadline for one KRPC request.
+    rpc_timeout_ms: u64 = 800,
+    /// Interval between polls of a pending RPC. The receive thread owns
+    /// the socket receive path, so responses arrive under a lock.
+    rpc_poll_ms: u64 = 8,
+    /// Concurrent outbound queries per iterative lookup round.
+    lookup_alpha: usize = 3,
+    /// Hard cap on iterative lookup rounds.
+    lookup_max_rounds: usize = 8,
+    /// Routing table capacity; eviction replaces the stalest entry.
+    max_table: usize = 128,
+    /// `nodes` payload cap for responses (BEP 5 convention: 8).
+    response_k: usize = 8,
+    /// Bounded storage: peers tracked per infohash.
+    max_peers_per_infohash: usize = 16,
+    /// Bounded storage: number of infohashes tracked at all.
+    max_tracked_infohashes: usize = 64,
+    /// Max peers returned per `getPeers` call.
+    max_lookup_peers: usize = 32,
+    /// Token rotation interval (current and previous epoch accepted).
+    token_epoch_ms: u64 = 5 * 60 * 1000,
+};
+
+pub const RpcError = net.Socket.SendError || bencode.EncodeError || Io.UnexpectedError || error{
+    Timeout,
+    InvalidResponse,
+    OutOfMemory,
+};
+
+const RemoteNode = struct {
+    id: NodeId,
+    addr: Addr,
+    last_seen_ms: i64,
+};
+
+const PeerEntry = struct {
+    addr: Addr,
+    added_ms: i64,
+};
+
+/// A node that answered `get_peers` and left a reusable announce token.
+pub const Responder = struct {
+    addr: Addr,
+    id: NodeId,
+    token: Token,
+};
+
+pub const GetPeersResult = struct {
+    /// Known peers for the infohash; caller frees via `Dht.freeResult`.
+    peers: []PeerEntry,
+    /// Token-bearing responders; caller frees via `Dht.freeResult`.
+    responders: []Responder,
+};
+
+/// Candidate for the iterative lookup.
+pub const Candidate = struct {
+    addr: Addr,
+    id: NodeId,
+    token: Token = undefined,
+    has_token: bool = false,
+    queried: bool = false,
+};
+
+const ParsedNode = struct {
+    id: NodeId,
+    addr: Addr,
+};
+
+/// Per-request transaction state. Heap-allocated so the receive thread
+/// can find and complete it by transaction id.
+const Pending = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    /// Full response datagram, copied in by the receive thread.
+    raw: [max_packet]u8 = undefined,
+    raw_len: usize = 0,
+
+    /// KRPC datagrams are MTU-capped in practice; anything larger is
+    /// truncated by the receive buffer and rejected by the decoder.
+    const max_packet = 1500;
+};
+
+const MsgError = error{
+    Malformed,
+    MissingToken,
+    BadPort,
+};
+
+const QueryError = MsgError || bencode.EncodeError;
+
+pub const Dht = struct {
+    alloc: std.mem.Allocator,
+    io: Io,
+    cfg: Config,
+
+    socket: net.Socket,
+    /// Our bound address (ip is 0.0.0.0 when bound unspecified).
+    self_addr: Addr,
+
+    id: NodeId,
+    secret: [12]u8,
+
+    running: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+    started: bool = false,
+
+    mu: Io.Mutex = .init,
+    table: std.ArrayList(RemoteNode) = .empty,
+    peers: std.AutoHashMapUnmanaged(NodeId, std.ArrayList(PeerEntry)) = .empty,
+    pending: std.AutoHashMapUnmanaged(u16, *Pending) = .empty,
+    tid: u16 = 0,
+
+    pub fn init(alloc: std.mem.Allocator, io: Io, bind: net.IpAddress, cfg: Config) !Dht {
+        const socket = try net.IpAddress.bind(&bind, io, .{ .mode = .dgram });
+        const ip4 = switch (socket.address) {
+            .ip4 => |a| a,
+            .ip6 => return error.AddressFamilyUnsupported,
+        };
+        var id: NodeId = undefined;
+        io.random(&id);
+        var secret: [12]u8 = undefined;
+        io.random(&secret);
+
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .cfg = cfg,
+            .socket = socket,
+            .self_addr = .{ .ip = ip4.bytes, .port = ip4.port },
+            .id = id,
+            .secret = secret,
+        };
+    }
+
+    /// Frees a result previously returned by `getPeers`.
+    pub fn freeResult(self: *Dht, res: GetPeersResult) void {
+        self.alloc.free(res.peers);
+        self.alloc.free(res.responders);
+    }
+
+    pub fn deinit(self: *Dht) void {
+        self.stop();
+        self.socket.close(self.io);
+        self.mu.lockUncancelable(self.io);
+        self.table.deinit(self.alloc);
+        var it = self.peers.iterator();
+        while (it.next()) |e| e.value_ptr.deinit(self.alloc);
+        self.peers.deinit(self.alloc);
+        var pit = self.pending.iterator();
+        while (pit.next()) |e| self.alloc.destroy(e.value_ptr.*);
+        self.pending.deinit(self.alloc);
+        self.mu.unlock(self.io);
+    }
+
+    /// Spawns the receive loop. Call once.
+    pub fn start(self: *Dht) !void {
+        if (self.started) return;
+        self.running.store(true, .release);
+        self.thread = try std.Thread.spawn(.{}, recvLoop, .{self});
+        self.started = true;
+    }
+
+    /// Signals shutdown and joins the receive loop; bounded by
+    /// `recv_drain_ms` beyond the last received packet.
+    pub fn stop(self: *Dht) void {
+        if (!self.started) return;
+        self.running.store(false, .release);
+        self.thread.join();
+        self.started = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Receive loop / server side
+    // ------------------------------------------------------------------
+
+    fn recvLoop(self: *Dht) void {
+        var buf: [Pending.max_packet]u8 = undefined;
+        const drain: Io.Timeout = .{ .duration = .{
+            .raw = .{ .nanoseconds = @as(i96, @intCast(self.cfg.recv_drain_ms)) * std.time.ns_per_ms },
+            .clock = .awake,
+        } };
+        while (self.running.load(.acquire)) {
+            const msg = self.socket.receiveTimeout(self.io, &buf, drain) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => {
+                    if (!self.running.load(.acquire)) return;
+                    continue;
+                },
+            };
+            self.handleDatagram(msg.from, msg.data) catch |err| {
+                // A malformed or failing datagram must never kill the node.
+                std.log.debug("dht: datagram dropped: {t}", .{err});
+            };
+        }
+    }
+
+    fn handleDatagram(self: *Dht, from: net.IpAddress, data: []u8) QueryError!void {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const from_addr: Addr = switch (from) {
+            .ip4 => |ip4| addrFromIp4(ip4),
+            else => return, // IPv4-only until M6
+        };
+
+        const v = bencode.decode(arena, data) catch return;
+        const tid = dictStr(v, "t") orelse return;
+        const y = dictStr(v, "y") orelse return;
+
+        if (std.mem.eql(u8, y, "q")) {
+            try self.handleQuery(arena, from_addr, v, tid);
+        } else if (std.mem.eql(u8, y, "r") or std.mem.eql(u8, y, "e")) {
+            self.deliverResponse(data, tid);
+        }
+        // Unknown KRPC message types are ignored.
+    }
+
+    fn handleQuery(self: *Dht, arena: std.mem.Allocator, from: Addr, msg: bencode.Value, tid: []const u8) QueryError!void {
+        const method = dictStr(msg, "q") orelse return error.Malformed;
+        const args = dictGet(msg, "a") orelse return error.Malformed;
+        const their_id = try nodeIdOf(args);
+
+        // Requesters are remembered by their advertised id, the way
+        // responses populate tables on the querying side.
+        self.insertNode(.{ .id = their_id, .addr = from, .last_seen_ms = nowMs(self.io) });
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(arena);
+
+        if (std.mem.eql(u8, method, "ping")) {
+            const r = try pingReply(arena, self.id);
+            try appendResponse(arena, &out, tid, r);
+        } else if (std.mem.eql(u8, method, "find_node")) {
+            const target = try nodeIdOf(args);
+            const near = try arena.alloc(RemoteNode, self.cfg.response_k + 1);
+            const n = self.closestInto(near, target);
+            const nodes = try compactNodes(arena, withoutSelf(near[0..n], from));
+            const r = try findNodeReply(arena, self.id, nodes);
+            try appendResponse(arena, &out, tid, r);
+        } else if (std.mem.eql(u8, method, "get_peers")) {
+            const infohash = try infoHashOf(args);
+            const token = self.makeToken(from, 0);
+            var vals: []bencode.Value = &.{};
+            var nodes: []u8 = &.{};
+            {
+                const local = try localPeers(self, arena, infohash);
+                if (local.len > 0) {
+                    vals = try compactPeerValues(arena, local);
+                } else {
+                    // Never hand a node its own address back.
+                    const near = try arena.alloc(RemoteNode, self.cfg.response_k + 1);
+                    const n = self.closestInto(near, infohash);
+                    nodes = try compactNodes(arena, withoutSelf(near[0..n], from));
+                }
+            }
+            const r = try getPeersReply(arena, self.id, token, vals, nodes);
+            try appendResponse(arena, &out, tid, r);
+        } else if (std.mem.eql(u8, method, "announce_peer")) {
+            try self.handleAnnounce(arena, from, args, tid, &out);
+        } else {
+            try appendError(arena, &out, tid, 204, "method unknown");
+        }
+
+        // Server-side delivery failures are non-fatal by definition.
+        self.sendTo(from, out.items) catch {};
+    }
+
+    fn handleAnnounce(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        from: Addr,
+        args: bencode.Value,
+        tid: []const u8,
+        out: *std.ArrayList(u8),
+    ) QueryError!void {
+        const infohash = try infoHashOf(args);
+        const token = dictStr(args, "token") orelse return error.MissingToken;
+        if (!self.verifyToken(from, token)) {
+            try appendError(arena, out, tid, 203, "bad token");
+            return;
+        }
+        const explicit_port: u16 = blk: {
+            const p = dictGet(args, "port") orelse break :blk 0;
+            if (p != .int) return error.BadPort;
+            break :blk std.math.cast(u16, @max(p.int, 0)) orelse return error.BadPort;
+        };
+        const implied = dictGet(args, "implied_port");
+        const port: u16 = if (implied != null and implied.? == .int and implied.?.int == 1)
+            from.port
+        else
+            explicit_port;
+        if (port == 0) {
+            try appendError(arena, out, tid, 203, "no port");
+            return;
+        }
+        self.storePeer(infohash, .{ .addr = .{ .ip = from.ip, .port = port }, .added_ms = nowMs(self.io) });
+        const r = try pingReply(arena, self.id);
+        try appendResponse(arena, out, tid, r);
+    }
+
+    fn deliverResponse(self: *Dht, data: []const u8, tid: []const u8) void {
+        if (tid.len != 2 or data.len == 0 or data.len > Pending.max_packet) return;
+        const key = std.mem.readInt(u16, tid[0..2], .big);
+        self.mu.lockUncancelable(self.io);
+        const entry_ptr = self.pending.getPtr(key) orelse {
+            self.mu.unlock(self.io);
+            return; // stale, duplicate, or unsolicited: ignored
+        };
+        const entry = entry_ptr.*;
+        if (entry.done.load(.acquire)) {
+            self.mu.unlock(self.io);
+            return;
+        }
+        @memcpy(entry.raw[0..data.len], data);
+        entry.raw_len = data.len;
+        entry.done.store(true, .release);
+        self.mu.unlock(self.io);
+    }
+
+    // ------------------------------------------------------------------
+    // Client side
+    // ------------------------------------------------------------------
+
+    fn sendTo(self: *Dht, to: Addr, bytes: []const u8) net.Socket.SendError!void {
+        const dest = net.IpAddress{ .ip4 = .{ .bytes = to.ip, .port = to.port } };
+        try self.socket.send(self.io, &dest, bytes);
+    }
+
+    fn nextTidLocked(self: *Dht) u16 {
+        while (true) {
+            self.tid +%= 1;
+            if (!self.pending.contains(self.tid)) return self.tid;
+        }
+    }
+
+    /// One KRPC exchange, bounded by `timeout_ms`. On success returns
+    /// the `r` dict, which aliases `arena`.
+    fn rpcCall(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        to: Addr,
+        method: []const u8,
+        args: bencode.Value,
+        timeout_ms: u64,
+    ) RpcError!bencode.Value {
+        // Register a transaction: create first, then take the lock once.
+        const entry = try self.alloc.create(Pending);
+        entry.* = .{};
+        self.mu.lockUncancelable(self.io);
+        const key = self.nextTidLocked();
+        self.pending.put(self.alloc, key, entry) catch |e| {
+            self.mu.unlock(self.io);
+            self.alloc.destroy(entry);
+            return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+            };
+        };
+        self.mu.unlock(self.io);
+        defer {
+            self.mu.lockUncancelable(self.io);
+            _ = self.pending.remove(key);
+            self.mu.unlock(self.io);
+            self.alloc.destroy(entry);
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(arena);
+        const tid = std.mem.toBytes(std.mem.nativeToBig(u16, key));
+        try appendQuery(arena, &out, &tid, method, args);
+        try self.sendTo(to, out.items);
+
+        const deadline_ms = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
+        var resp_bytes: []const u8 = &.{};
+        while (true) {
+            self.mu.lockUncancelable(self.io);
+            const done = entry.done.load(.acquire);
+            const len = entry.raw_len;
+            self.mu.unlock(self.io);
+            if (done) {
+                // The receive thread writes nothing after setting `done`.
+                resp_bytes = try arena.dupe(u8, entry.raw[0..len]);
+                break;
+            }
+            if (nowMs(self.io) >= deadline_ms) return error.Timeout;
+            self.io.sleep(
+                .{ .nanoseconds = @as(i96, @intCast(self.cfg.rpc_poll_ms)) * std.time.ns_per_ms },
+                .awake,
+            ) catch {};
+        }
+
+        const v = bencode.decode(arena, resp_bytes) catch return error.InvalidResponse;
+        const y = dictStr(v, "y") orelse return error.InvalidResponse;
+        if (std.mem.eql(u8, y, "e")) return error.InvalidResponse;
+        if (!std.mem.eql(u8, y, "r")) return error.InvalidResponse;
+        return dictGet(v, "r") orelse error.InvalidResponse;
+    }
+
+    pub fn ping(self: *Dht, to: Addr) RpcError!void {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const args = try pingArgs(arena, self.id);
+        const resp = try self.rpcCall(arena, to, "ping", args, self.cfg.rpc_timeout_ms);
+        const their_id = nodeIdOf(resp) catch return error.InvalidResponse;
+        self.insertNode(.{ .id = their_id, .addr = to, .last_seen_ms = nowMs(self.io) });
+    }
+
+    pub fn bootstrap(self: *Dht, addrs: []const Addr) RpcError!usize {
+        var ok: usize = 0;
+        for (addrs) |addr| {
+            self.ping(addr) catch continue;
+            ok += 1;
+        }
+        return ok;
+    }
+
+    /// Iterative `get_peers`. Returns locally stored peers plus every
+    /// peer discovered in the swarm, and the token-bearing responders.
+    pub fn getPeers(self: *Dht, infohash: NodeId) RpcError!GetPeersResult {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var peers: std.ArrayList(PeerEntry) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(arena);
+
+        var cands: std.ArrayList(Candidate) = .empty;
+        var cand_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer cand_idx.deinit(arena);
+
+        // Local knowledge first: peers already stored for this hash.
+        {
+            const local = try localPeers(self, arena, infohash);
+            for (local) |p| {
+                try seen.put(arena, p.addr.key(), {});
+                try peers.append(arena, p);
+            }
+        }
+        // Seed candidates from the routing table.
+        {
+            const seed = try arena.alloc(RemoteNode, self.cfg.lookup_alpha * 4);
+            const n = self.closestInto(seed, infohash);
+            for (seed[0..n]) |node| {
+                try addCandidate(arena, &cands, &cand_idx, node.addr, node.id, self.self_addr);
+            }
+        }
+
+        var round: usize = 0;
+        while (round < self.cfg.lookup_max_rounds) : (round += 1) {
+            // Nearest-first indices of unqueried candidates.
+            var ids: std.ArrayList(usize) = .empty;
+            for (cands.items, 0..) |c, i| {
+                if (!c.queried) try ids.append(arena, i);
+            }
+            if (ids.items.len == 0) break;
+            var sort_ctx: CandCtx = .{ .target = infohash, .cands = cands.items };
+            std.mem.sort(usize, ids.items, &sort_ctx, candLess);
+            const batch = @min(self.cfg.lookup_alpha, ids.items.len);
+
+            for (ids.items[0..batch]) |i| {
+                cands.items[i].queried = true;
+                const args = try getPeersArgs(arena, self.id, infohash);
+                const resp = self.rpcCall(arena, cands.items[i].addr, "get_peers", args, self.cfg.rpc_timeout_ms) catch {
+                    // Unreachable/timeout: try the next candidate. OOM is
+                    // swallowed by design here; DHT lookups are best-effort.
+                    continue;
+                };
+                const their_id = nodeIdOf(resp) catch continue;
+
+                cands.items[i].id = their_id;
+                self.insertNode(.{ .id = their_id, .addr = cands.items[i].addr, .last_seen_ms = nowMs(self.io) });
+
+                if (dictStr(resp, "token")) |tok| {
+                    if (tok.len == token_len) {
+                        cands.items[i].token = tok[0..token_len].*;
+                        cands.items[i].has_token = true;
+                    }
+                }
+
+                if (dictGet(resp, "values")) |values| {
+                    if (values == .list) {
+                        for (values.list) |item| {
+                            if (item != .str or item.str.len != compact_peer_len) continue;
+                            const peer_addr = parseCompactPeer(item.str) orelse continue;
+                            const key = peer_addr.key();
+                            if (seen.contains(key)) continue;
+                            try seen.put(arena, key, {});
+                            if (peers.items.len < self.cfg.max_lookup_peers) {
+                                try peers.append(arena, .{ .addr = peer_addr, .added_ms = nowMs(self.io) });
+                            }
+                        }
+                    }
+                }
+
+                if (dictGet(resp, "nodes")) |nodes_field| {
+                    if (nodes_field == .str) {
+                        const parsed = try parseCompactNodes(arena, nodes_field.str);
+                        for (parsed) |n| {
+                            try addCandidate(arena, &cands, &cand_idx, n.addr, n.id, self.self_addr);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hand out owned results.
+        var responders: std.ArrayList(Responder) = .empty;
+        errdefer responders.deinit(self.alloc);
+        for (cands.items) |c| {
+            if (c.has_token) {
+                try responders.append(self.alloc, .{ .addr = c.addr, .id = c.id, .token = c.token });
+            }
+        }
+        const peers_out = try self.alloc.dupe(PeerEntry, peers.items);
+        errdefer self.alloc.free(peers_out);
+        const responders_out = try responders.toOwnedSlice(self.alloc);
+        return .{ .peers = peers_out, .responders = responders_out };
+    }
+
+    /// Iterative announce: `getPeers` for tokens, then `announce_peer`
+    /// to every token holder; returns how many were accepted. Our own
+    /// presence is stored locally as well, so this node can serve the
+    /// hash immediately.
+    pub fn announcePeer(self: *Dht, infohash: NodeId, port: u16) RpcError!usize {
+        const res = try self.getPeers(infohash);
+        defer self.freeResult(res);
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var ok: usize = 0;
+        for (res.responders) |r| {
+            const args = try announceArgs(arena, self.id, infohash, port, r.token);
+            const resp = self.rpcCall(arena, r.addr, "announce_peer", args, self.cfg.rpc_timeout_ms) catch continue;
+            const their_id = nodeIdOf(resp) catch continue;
+            self.insertNode(.{ .id = their_id, .addr = r.addr, .last_seen_ms = nowMs(self.io) });
+            ok += 1;
+        }
+        // Self-record: this node keeps serving the hash whether or not
+        // any DHT peer was reachable.
+        self.storePeer(infohash, .{
+            .addr = .{ .ip = self.self_addr.ip, .port = port },
+            .added_ms = nowMs(self.io),
+        });
+        return ok;
+    }
+
+    // ------------------------------------------------------------------
+    // Shared state (all callers may rely on these taking `mu` once)
+    // ------------------------------------------------------------------
+
+    fn insertNode(self: *Dht, node: RemoteNode) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.table.items) |*n| {
+            if (n.addr.eql(node.addr)) {
+                n.id = node.id;
+                n.last_seen_ms = node.last_seen_ms;
+                return;
+            }
+        }
+        if (self.table.items.len < self.cfg.max_table) {
+            // A full table is survivable; skip the insert on OOM.
+            self.table.append(self.alloc, node) catch {};
+            return;
+        }
+        // Bounded table: replace the stalest entry.
+        var oldest: usize = 0;
+        for (self.table.items, 0..) |n, i| {
+            if (n.last_seen_ms < self.table.items[oldest].last_seen_ms) oldest = i;
+        }
+        self.table.items[oldest] = node;
+    }
+
+    fn storePeer(self: *Dht, infohash: NodeId, entry: PeerEntry) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const gop = self.peers.getOrPut(self.alloc, infohash) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        // Coarse bound on tracked infohashes: when over budget, drop an
+        // arbitrary hash (DHT state is self-refreshing).
+        if (!gop.found_existing and self.peers.count() > self.cfg.max_tracked_infohashes) {
+            var it = self.peers.iterator();
+            if (it.next()) |victim| _ = self.peers.remove(victim.key_ptr.*);
+        }
+        const list = gop.value_ptr;
+        for (list.items) |*p| {
+            if (p.addr.eql(entry.addr)) {
+                p.added_ms = entry.added_ms;
+                return;
+            }
+        }
+        if (list.items.len < self.cfg.max_peers_per_infohash) {
+            list.append(self.alloc, entry) catch {};
+            return;
+        }
+        var oldest: usize = 0;
+        for (list.items, 0..) |p, i| {
+            if (p.added_ms < list.items[oldest].added_ms) oldest = i;
+        }
+        list.items[oldest] = entry;
+    }
+
+    /// Copies up to `out.len` table nodes, nearest to `target` first.
+    fn closestInto(self: *Dht, out: []RemoteNode, target: NodeId) usize {
+        if (out.len == 0) return 0;
+        self.mu.lockUncancelable(self.io);
+        const n = @min(self.table.items.len, out.len);
+        if (n == 0) {
+            self.mu.unlock(self.io);
+            return 0;
+        }
+        @memcpy(out[0..n], self.table.items[0..n]);
+        self.mu.unlock(self.io);
+        // `mu` is released above; the sort below takes no locks.
+        var ctx: NodeCtx = .{ .target = target };
+        std.mem.sort(RemoteNode, out[0..n], &ctx, nodeLess);
+        return n;
+    }
+
+    fn localPeers(self: *Dht, arena: std.mem.Allocator, infohash: NodeId) error{OutOfMemory}![]PeerEntry {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const list = self.peers.getPtr(infohash) orelse return &.{};
+        return arena.dupe(PeerEntry, list.items);
+    }
+
+    // ------------------------------------------------------------------
+    // Tokens
+    // ------------------------------------------------------------------
+
+    fn tokenEpochOf(self: *Dht) i64 {
+        return @divTrunc(nowMs(self.io), @as(i64, @intCast(self.cfg.token_epoch_ms)));
+    }
+
+    fn tokenForEpoch(self: *Dht, from: Addr, epoch: i64) Token {
+        var content: [12 + 8 + 4 + 2]u8 = undefined;
+        @memcpy(content[0..12], &self.secret);
+        std.mem.writeInt(i64, content[12..20], epoch, .big);
+        @memcpy(content[20..24], &from.ip);
+        content[24] = @intCast(from.port >> 8);
+        content[25] = @intCast(from.port & 0xff);
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(&content, &digest, .{});
+        return digest[0..token_len].*;
+    }
+
+    /// `steps_back` epoch offsets; 0 is current, 1 the previous.
+    fn makeToken(self: *Dht, from: Addr, steps_back: u8) Token {
+        return self.tokenForEpoch(from, self.tokenEpochOf() - steps_back);
+    }
+
+    pub fn verifyToken(self: *Dht, from: Addr, provided: []const u8) bool {
+        if (provided.len != token_len) return false;
+        const epoch = self.tokenEpochOf();
+        const cur = self.tokenForEpoch(from, epoch);
+        const prev = self.tokenForEpoch(from, epoch - 1);
+        return std.mem.eql(u8, provided, &cur) or std.mem.eql(u8, provided, &prev);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn nowMs(io: Io) i64 {
+    return Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+fn dictGet(v: bencode.Value, key: []const u8) ?bencode.Value {
+    if (v != .dict) return null;
+    for (v.dict) |kv| {
+        if (std.mem.eql(u8, kv.key, key)) return kv.val;
+    }
+    return null;
+}
+
+fn dictStr(v: bencode.Value, key: []const u8) ?[]const u8 {
+    const got = dictGet(v, key) orelse return null;
+    if (got != .str) return null;
+    return got.str;
+}
+
+fn nodeIdOf(v: bencode.Value) MsgError!NodeId {
+    const id = dictStr(v, "id") orelse return error.Malformed;
+    if (id.len != node_id_len) return error.Malformed;
+    return id[0..node_id_len].*;
+}
+
+fn infoHashOf(v: bencode.Value) MsgError!NodeId {
+    const id = dictStr(v, "info_hash") orelse return error.Malformed;
+    if (id.len != node_id_len) return error.Malformed;
+    return id[0..node_id_len].*;
+}
+
+const NodeCtx = struct {
+    target: NodeId,
+};
+
+fn nodeLess(ctx: *const NodeCtx, a: RemoteNode, b: RemoteNode) bool {
+    return distCmp(ctx.target, a.id, b.id) == .lt;
+}
+
+const CandCtx = struct {
+    target: NodeId,
+    cands: []const Candidate,
+};
+
+fn candLess(ctx: *const CandCtx, x: usize, y: usize) bool {
+    return distCmp(ctx.target, ctx.cands[x].id, ctx.cands[y].id) == .lt;
+}
+
+/// xor distance ordering: smaller is closer.
+fn distCmp(target: NodeId, x: NodeId, y: NodeId) std.math.Order {
+    for (0..node_id_len) |i| {
+        const dx = x[i] ^ target[i];
+        const dy = y[i] ^ target[i];
+        if (dx != dy) return if (dx < dy) .lt else .gt;
+    }
+    return .eq;
+}
+
+/// Drops `self_addr` from a candidate list in-place; used so responses
+/// never hand a node its own address back.
+fn withoutSelf(nodes: []RemoteNode, exclude: Addr) []RemoteNode {
+    var m: usize = 0;
+    for (nodes) |n| {
+        if (n.addr.eql(exclude)) continue;
+        nodes[m] = n;
+        m += 1;
+    }
+    return nodes[0..m];
+}
+
+fn addCandidate(
+    arena: std.mem.Allocator,
+    cands: *std.ArrayList(Candidate),
+    cand_idx: *std.AutoHashMapUnmanaged(u64, usize),
+    addr: Addr,
+    id: NodeId,
+    skip: ?Addr,
+) error{OutOfMemory}!void {
+    if (cand_idx.contains(addr.key())) return;
+    if (skip) |s| {
+        if (s.eql(addr)) return;
+    }
+    const i = cands.items.len;
+    try cands.append(arena, .{ .addr = addr, .id = id });
+    try cand_idx.put(arena, addr.key(), i);
+}
+
+// ---------------------------------------------------------------------------
+// KRPC encoding
+// ---------------------------------------------------------------------------
+
+fn appendQuery(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    tid: []const u8,
+    method: []const u8,
+    args: bencode.Value,
+) bencode.EncodeError!void {
+    const t = try arena.dupe(u8, tid);
+    const q = try arena.dupe(u8, method);
+    const v: bencode.Value = .{ .dict = &[_]bencode.KV{
+        .{ .key = "t", .val = .{ .str = t } },
+        .{ .key = "y", .val = .{ .str = "q" } },
+        .{ .key = "q", .val = .{ .str = q } },
+        .{ .key = "a", .val = args },
+    } };
+    const bytes = try bencode.encode(arena, v, false);
+    try out.appendSlice(arena, bytes);
+}
+
+fn appendResponse(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    tid: []const u8,
+    r_value: bencode.Value,
+) bencode.EncodeError!void {
+    const t = try arena.dupe(u8, tid);
+    const v: bencode.Value = .{ .dict = &[_]bencode.KV{
+        .{ .key = "t", .val = .{ .str = t } },
+        .{ .key = "y", .val = .{ .str = "r" } },
+        .{ .key = "r", .val = r_value },
+    } };
+    const bytes = try bencode.encode(arena, v, false);
+    try out.appendSlice(arena, bytes);
+}
+
+fn appendError(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    tid: []const u8,
+    code: i64,
+    text: []const u8,
+) bencode.EncodeError!void {
+    const t = try arena.dupe(u8, tid);
+    const text_slice = try arena.dupe(u8, text);
+    const v: bencode.Value = .{ .dict = &[_]bencode.KV{
+        .{ .key = "t", .val = .{ .str = t } },
+        .{ .key = "y", .val = .{ .str = "e" } },
+        .{ .key = "e", .val = .{ .list = &[_]bencode.Value{
+            .{ .int = code },
+            .{ .str = text_slice },
+        } } },
+    } };
+    const bytes = try bencode.encode(arena, v, false);
+    try out.appendSlice(arena, bytes);
+}
+
+fn pingReply(arena: std.mem.Allocator, id: NodeId) bencode.EncodeError!bencode.Value {
+    const id_slice = try arena.dupe(u8, &id);
+    return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = "id", .val = .{ .str = id_slice } },
+    }) };
+}
+
+fn findNodeReply(arena: std.mem.Allocator, id: NodeId, nodes: []const u8) bencode.EncodeError!bencode.Value {
+    const id_slice = try arena.dupe(u8, &id);
+    const nodes_slice = try arena.dupe(u8, nodes);
+    return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = "id", .val = .{ .str = id_slice } },
+        .{ .key = "nodes", .val = .{ .str = nodes_slice } },
+    }) };
+}
+
+fn getPeersReply(
+    arena: std.mem.Allocator,
+    id: NodeId,
+    token: Token,
+    values: []const bencode.Value,
+    nodes: []const u8,
+) bencode.EncodeError!bencode.Value {
+    const id_slice = try arena.dupe(u8, &id);
+    const token_slice = try arena.dupe(u8, &token);
+    var kvs: std.ArrayList(bencode.KV) = .empty;
+    try kvs.append(arena, .{ .key = "id", .val = .{ .str = id_slice } });
+    try kvs.append(arena, .{ .key = "token", .val = .{ .str = token_slice } });
+    if (values.len > 0) {
+        try kvs.append(arena, .{ .key = "values", .val = .{ .list = values } });
+    } else {
+        const nodes_slice = try arena.dupe(u8, nodes);
+        try kvs.append(arena, .{ .key = "nodes", .val = .{ .str = nodes_slice } });
+    }
+    return .{ .dict = try kvs.toOwnedSlice(arena) };
+}
+
+fn pingArgs(arena: std.mem.Allocator, id: NodeId) bencode.EncodeError!bencode.Value {
+    const id_slice = try arena.dupe(u8, &id);
+    // The KV array itself must live in the arena too: a stack literal
+    // would die with this frame while the Value escapes it.
+    return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = "id", .val = .{ .str = id_slice } },
+    }) };
+}
+
+fn getPeersArgs(arena: std.mem.Allocator, id: NodeId, infohash: NodeId) bencode.EncodeError!bencode.Value {
+    const id_slice = try arena.dupe(u8, &id);
+    const info_slice = try arena.dupe(u8, &infohash);
+    // See pingArgs: the KV array must outlive this frame.
+    return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = "id", .val = .{ .str = id_slice } },
+        .{ .key = "info_hash", .val = .{ .str = info_slice } },
+    }) };
+}
+
+fn announceArgs(
+    arena: std.mem.Allocator,
+    id: NodeId,
+    infohash: NodeId,
+    port: u16,
+    token: Token,
+) bencode.EncodeError!bencode.Value {
+    const id_slice = try arena.dupe(u8, &id);
+    const info_slice = try arena.dupe(u8, &infohash);
+    const token_slice = try arena.dupe(u8, &token);
+    // See pingArgs: the KV array must outlive this frame.
+    return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = "id", .val = .{ .str = id_slice } },
+        .{ .key = "info_hash", .val = .{ .str = info_slice } },
+        .{ .key = "port", .val = .{ .int = port } },
+        .{ .key = "token", .val = .{ .str = token_slice } },
+    }) };
+}
+
+fn compactNodes(arena: std.mem.Allocator, nodes: []const RemoteNode) error{OutOfMemory}![]u8 {
+    const out = try arena.alloc(u8, nodes.len * compact_node_len);
+    for (nodes, 0..) |n, i| {
+        const o = out[i * compact_node_len ..][0..compact_node_len];
+        @memcpy(o[0..node_id_len], &n.id);
+        @memcpy(o[20..24], &n.addr.ip);
+        o[24] = @intCast(n.addr.port >> 8);
+        o[25] = @intCast(n.addr.port & 0xff);
+    }
+    return out;
+}
+
+fn compactPeerValues(arena: std.mem.Allocator, entries: []const PeerEntry) error{OutOfMemory}![]bencode.Value {
+    const out = try arena.alloc(bencode.Value, entries.len);
+    for (entries, 0..) |e, i| {
+        const bytes = try arena.alloc(u8, compact_peer_len);
+        @memcpy(bytes[0..4], &e.addr.ip);
+        bytes[4] = @intCast(e.addr.port >> 8);
+        bytes[5] = @intCast(e.addr.port & 0xff);
+        out[i] = .{ .str = bytes };
+    }
+    return out;
+}
+
+fn parseCompactNodes(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]ParsedNode {
+    if (bytes.len == 0) return &.{};
+    // Trailing garbage is dropped rather than rejecting the message;
+    // real nodes occasionally pad.
+    const count = bytes.len / compact_node_len;
+    if (count == 0) return &.{};
+    const out = try arena.alloc(ParsedNode, count);
+    for (0..count) |i| {
+        const chunk = bytes[i * compact_node_len ..][0..compact_node_len];
+        out[i] = .{
+            .id = chunk[0..node_id_len].*,
+            .addr = .{
+                .ip = chunk[20..24].*,
+                .port = (@as(u16, chunk[24]) << 8) | chunk[25],
+            },
+        };
+    }
+    return out;
+}
+
+fn parseCompactPeer(bytes: []const u8) ?Addr {
+    if (bytes.len != compact_peer_len) return null;
+    return .{
+        .ip = bytes[0..4].*,
+        .port = (@as(u16, bytes[4]) << 8) | bytes[5],
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "krpc query and response roundtrip" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const test_id: NodeId = [_]u8{1} ++ [_]u8{0} ** 19;
+    var out: std.ArrayList(u8) = .empty;
+    try appendQuery(arena, &out, "t1", "ping", try pingArgs(arena, test_id));
+
+    const v = try bencode.decode(arena, out.items);
+    try testing.expectEqualStrings("q", dictStr(v, "y").?);
+    try testing.expectEqualStrings("ping", dictStr(v, "q").?);
+    try testing.expectEqualStrings("t1", dictStr(v, "t").?);
+    const their_id = try nodeIdOf(dictGet(v, "a").?);
+    try testing.expectEqual(test_id[0], their_id[0]);
+
+    var r_out: std.ArrayList(u8) = .empty;
+    try appendResponse(arena, &r_out, "t1", try pingReply(arena, their_id));
+    const rv = try bencode.decode(arena, r_out.items);
+    try testing.expectEqualStrings("r", dictStr(rv, "y").?);
+    const rid = try nodeIdOf(dictGet(rv, "r").?);
+    try testing.expectEqual(test_id[0], rid[0]);
+
+    var e_out: std.ArrayList(u8) = .empty;
+    try appendError(arena, &e_out, "t1", 203, "bad token");
+    const ev = try bencode.decode(arena, e_out.items);
+    try testing.expectEqualStrings("e", dictStr(ev, "y").?);
+    const e_list = dictGet(ev, "e").?;
+    try testing.expectEqual(@as(i64, 203), e_list.list[0].int);
+    try testing.expectEqualStrings("bad token", e_list.list[1].str);
+}
+
+test "compact nodes and peers roundtrip" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const nodes = [_]RemoteNode{
+        .{ .id = [_]u8{1} ++ [_]u8{2} ** 19, .addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = 6881 }, .last_seen_ms = 0 },
+        .{ .id = [_]u8{2} ++ [_]u8{3} ** 19, .addr = .{ .ip = .{ 192, 168, 0, 2 }, .port = 30000 }, .last_seen_ms = 0 },
+    };
+    const bytes = try compactNodes(arena, &nodes);
+    try testing.expectEqual(nodes.len * compact_node_len, bytes.len);
+    const parsed = try parseCompactNodes(arena, bytes);
+    try testing.expectEqual(@as(usize, 2), parsed.len);
+    try testing.expectEqual(@as(u16, 6881), parsed[0].addr.port);
+    try testing.expectEqual(nodes[1].id[0], parsed[1].id[0]);
+    try testing.expectEqual(@as(u8, 192), parsed[1].addr.ip[0]);
+
+    // Trailing partial node is dropped, not fatal.
+    const padded = try arena.dupe(u8, bytes[0 .. bytes.len - 5]);
+    const parsed2 = try parseCompactNodes(arena, padded);
+    try testing.expectEqual(@as(usize, 1), parsed2.len);
+
+    const entries = [_]PeerEntry{
+        .{ .addr = .{ .ip = .{ 10, 0, 0, 1 }, .port = 4444 }, .added_ms = 0 },
+        .{ .addr = .{ .ip = .{ 10, 0, 0, 2 }, .port = 5555 }, .added_ms = 0 },
+    };
+    const vals = try compactPeerValues(arena, &entries);
+    const back = parseCompactPeer(vals[0].str).?;
+    try testing.expectEqual(@as(u16, 4444), back.port);
+    const junk = parseCompactPeer("abc");
+    try testing.expect(junk == null);
+}
+
+test "token rotation and expiry" {
+    const io = testing.io;
+    var dht = try Dht.init(
+        testing.allocator,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .token_epoch_ms = 1 }, // tiny epochs exercise the rotation window
+    );
+    defer dht.deinit();
+
+    const from = Addr{ .ip = .{ 127, 0, 0, 1 }, .port = 6881 };
+    const tok = dht.makeToken(from, 0);
+    try testing.expect(dht.verifyToken(from, &tok));
+    const prev = dht.makeToken(from, 1);
+    try testing.expect(dht.verifyToken(from, &prev));
+    const stale = dht.makeToken(from, 2);
+    try testing.expect(!dht.verifyToken(from, &stale));
+    const other = Addr{ .ip = .{ 127, 0, 0, 1 }, .port = 6882 };
+    try testing.expect(!dht.verifyToken(other, &tok));
+    try testing.expect(!dht.verifyToken(from, "bad-tok"));
+}
+
+test "two nodes: bootstrap, announce, getPeers" {
+    const io = testing.io;
+    const cfg: Config = .{
+        .rpc_timeout_ms = 400,
+        .recv_drain_ms = 100,
+        .rpc_poll_ms = 4,
+    };
+    var node_a = try Dht.init(
+        testing.allocator,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        cfg,
+    );
+    defer node_a.deinit();
+    var node_b = try Dht.init(
+        testing.allocator,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        cfg,
+    );
+    defer node_b.deinit();
+    try node_a.start();
+    try node_b.start();
+
+    // A learns of B only through its address; after the bootstrap ping
+    // both tables know each other.
+    const b_addr = Addr{ .ip = .{ 127, 0, 0, 1 }, .port = node_b.self_addr.port };
+    const boot = try node_a.bootstrap(&[_]Addr{b_addr});
+    try testing.expectEqual(@as(usize, 1), boot);
+
+    // A announces a commit-shaped infohash with its peer-wire port.
+    const infohash: NodeId = [_]u8{0x2a} ++ [_]u8{0} ** 19;
+    const announced = try node_a.announcePeer(infohash, 30000);
+    try testing.expect(announced >= 1);
+
+    // B must now serve A's presence for that hash.
+    const res = try node_b.getPeers(infohash);
+    defer node_b.freeResult(res);
+    try testing.expect(res.peers.len >= 1);
+    var found = false;
+    for (res.peers) |p| {
+        if (p.addr.port == 30000) found = true;
+    }
+    try testing.expect(found);
+}

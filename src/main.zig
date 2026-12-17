@@ -73,4 +73,5 @@ pub fn main(init: std.process.Init) !void {
 test {
     // Pull in modules so their unit tests run with `zig build test`.
     _ = bencode;
+    _ = @import("dht.zig");
 }
