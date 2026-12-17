@@ -1,0 +1,872 @@
+//! GitTorrent peer wire: BEP 3 handshake + framing over TCP, BEP 10
+//! extension negotiation, and the `ut_gittorrent` extension messages.
+//!
+//! Wire fidelity notes (upstream studied in docs/STUDY.md):
+//!   - The BEP 3 `infohash` field carries the *git commit SHA-1* during
+//!     rendezvous — it is a discovery key, not a content hash.
+//!   - Peer ids are `"-WW<pkgver>-" + 12 random chars`, matching
+//!     upstream's `-WW` client code.
+//!   - The `ut_gittorrent` extension (name `ut_gittorrent` in the BEP 10
+//!     `m` map) sends payloads shaped `d10:gittorrent d<key> <value> e e`:
+//!       ask:          {gittorrent: {sha: <40-char lowercase hex>}}
+//!       sendTorrent:  {gittorrent: {infoHash: <40-char hex>}}   (M6)
+//!     Both sides are byte strings of ASCII hex, not raw bytes. Git
+//!     hashes travel as hex for compatibility with upstream's JSON-ish
+//!     encoding habits, raw 20-byte values only in the BEP 3 handshake.
+//!   - v0.x divergence (documented in docs/PLAN.md): the packfile itself
+//!     streams over this connection as
+//!       pack chunks: {gittorrent: {pack: <raw bytes>}}
+//!       terminator:  {gittorrent: {packEnd: {sha1: <hex of packfile>,
+//!                                             size: <total bytes>}}}
+//!     M6 replaces this with real torrent semantics (piece engine).
+//!
+//! All socket reads take a deadline (`posix.poll`-based) so a hostile or
+//! silent peer cannot park a connection.
+
+const std = @import("std");
+const Io = std.Io;
+const net = std.Io.net;
+const posix = std.posix;
+const bencode = @import("bencode.zig");
+const dht = @import("dht.zig");
+
+pub const id_len = dht.node_id_len;
+pub const hex_len = 2 * id_len;
+pub const handshake_len = 1 + 19 + 8 + 2 * id_len;
+pub const protocol_name = "BitTorrent protocol";
+
+/// Upstream's client code byte pair in peer ids; kept for wire fidelity.
+pub const client_code = "-WW0101-";
+
+/// BEP 10 reserved-byte flags we set: extension protocol (byte 5, 0x10)
+/// and DHT-capable (byte 0, 0x01).
+pub const reserved_flags: [8]u8 = .{ 0x01, 0, 0, 0, 0, 0x10, 0, 0 };
+
+pub const ext_msg_id: u8 = 20; // BEP 10 "extended" message id
+pub const keepalive_id: u8 = 0xff; // internal: length-0 frame
+
+pub const Config = struct {
+    /// Deadline for the BEP 3 handshake exchange.
+    handshake_timeout_ms: u64 = 2_000,
+    /// Deadline per subsequent frame read.
+    msg_timeout_ms: u64 = 2_000,
+    /// Cap on one BEP-3 frame payload (pack chunks included).
+    max_frame: usize = 64 * 1024,
+    /// v0.x direct-pack chunk size.
+    pack_chunk_len: usize = 16 * 1024,
+    /// Hard cap on one transferred packfile.
+    max_pack_bytes: usize = 256 * 1024 * 1024,
+    /// Client string advertised in the BEP 10 `v` field.
+    client_name: []const u8 = "gt-zig/0.1.0",
+};
+
+pub const ConnError = net.IpAddress.ConnectError || bencode.EncodeError || std.mem.Allocator.Error || error{
+    Timeout,
+    Closed,
+    Io,
+    HandshakeMalformed,
+    HandshakeMismatch,
+    FrameTooLarge,
+    NotSupported,
+    ProtocolMalformed,
+    SizeLimit,
+    HashMismatch,
+};
+
+/// Git commit SHA in GitTorrent's wire form: 40 lowercase hex chars.
+pub fn hexEncode(out: *[hex_len]u8, raw: *const [id_len]u8) void {
+    const digits = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0xf];
+    }
+}
+
+pub fn hexDecode(out: *[id_len]u8, hex: []const u8) error{BadHex}!void {
+    if (hex.len != hex_len) return error.BadHex;
+    var raw: [id_len]u8 = undefined;
+    for (0..id_len) |i| {
+        const hi = hexDigit(hex[i * 2]) orelse return error.BadHex;
+        const lo = hexDigit(hex[i * 2 + 1]) orelse return error.BadHex;
+        raw[i] = (hi << 4) | lo;
+    }
+    out.* = raw;
+}
+
+fn hexDigit(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        else => null,
+    };
+}
+
+/// Peer id of the form "-WW<pkgver>-<12 random chars>".
+pub fn makePeerId(io: Io) [id_len]u8 {
+    var ent: [6]u8 = undefined;
+    io.random(&ent);
+    var out: [id_len]u8 = undefined;
+    @memcpy(out[0..client_code.len], client_code);
+    const digits = "0123456789abcdef";
+    for (ent, 0..) |b, i| {
+        out[client_code.len + i * 2] = digits[b >> 4];
+        out[client_code.len + i * 2 + 1] = digits[b & 0xf];
+    }
+    return out;
+}
+
+pub const Handshake = struct {
+    infohash: [id_len]u8,
+    peer_id: [id_len]u8,
+};
+
+pub fn encodeHandshake(h: Handshake, out: *[handshake_len]u8) void {
+    out[0] = 19;
+    @memcpy(out[1..20], protocol_name);
+    @memcpy(out[20..28], &reserved_flags);
+    @memcpy(out[28..48], &h.infohash);
+    @memcpy(out[48..68], &h.peer_id);
+}
+
+pub fn decodeHandshake(bytes: *const [handshake_len]u8) error{HandshakeMalformed}!Handshake {
+    if (bytes[0] != 19) return error.HandshakeMalformed;
+    if (!std.mem.eql(u8, bytes[1..20], protocol_name)) return error.HandshakeMalformed;
+    // Refuse peers that cannot speak BEP 10 extensions.
+    if (bytes[25] & 0x10 == 0) return error.HandshakeMalformed;
+    return .{
+        .infohash = bytes[28..48].*,
+        .peer_id = bytes[48 .. 48 + id_len].*,
+    };
+}
+
+pub fn appendFrame(arena: std.mem.Allocator, out: *std.ArrayList(u8), msg_id: u8, payload: []const u8) bencode.EncodeError!void {
+    if (payload.len > std.math.maxInt(u32) - 1) return error.NestedTooDeep; // unreachable in practice
+    const len = 1 + payload.len;
+    var prefix: [4]u8 = undefined;
+    std.mem.writeInt(u32, &prefix, @intCast(len), .big);
+    try out.appendSlice(arena, &prefix);
+    try out.append(arena, msg_id);
+    try out.appendSlice(arena, payload);
+}
+
+pub fn appendKeepalive(arena: std.mem.Allocator, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+    try out.appendSlice(arena, &.{ 0, 0, 0, 0 });
+}
+
+pub const Frame = struct {
+    msg_id: u8,
+    payload: []const u8,
+};
+
+// ---------------------------------------------------------------------------
+// ut_gittorrent message payloads (shared shapes for both roles)
+// ---------------------------------------------------------------------------
+
+fn gittorrentEnvelope(arena: std.mem.Allocator, inner_key: []const u8, inner_val: bencode.Value) bencode.EncodeError!bencode.Value {
+    const inner_k = try arena.dupe(u8, inner_key);
+    const env_k = @constCast("gittorrent");
+    return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = env_k, .val = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+            .{ .key = inner_k, .val = inner_val },
+        }) } },
+    }) };
+}
+
+fn hexValue(arena: std.mem.Allocator, hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
+    return .{ .str = try arena.dupe(u8, hex) };
+}
+
+pub fn askPayload(arena: std.mem.Allocator, sha_hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
+    return gittorrentEnvelope(arena, "sha", try hexValue(arena, sha_hex));
+}
+
+pub fn sendTorrentPayload(arena: std.mem.Allocator, infohash_hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
+    return gittorrentEnvelope(arena, "infoHash", try hexValue(arena, infohash_hex));
+}
+
+pub fn packChunkPayload(arena: std.mem.Allocator, chunk: []const u8) bencode.EncodeError!bencode.Value {
+    return gittorrentEnvelope(arena, "pack", .{ .str = try arena.dupe(u8, chunk) });
+}
+
+pub const PackEnd = struct {
+    sha1_hex: [hex_len]u8,
+    size: usize,
+};
+
+pub fn packEndPayload(arena: std.mem.Allocator, pack_end: PackEnd) bencode.EncodeError!bencode.Value {
+    const sha1_hex = try arena.dupe(u8, &pack_end.sha1_hex);
+    const inner: bencode.Value = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = "sha1", .val = .{ .str = sha1_hex } },
+        .{ .key = "size", .val = .{ .int = @intCast(pack_end.size) } },
+    }) };
+    return gittorrentEnvelope(arena, "packEnd", inner);
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+pub const Conn = struct {
+    alloc: std.mem.Allocator,
+    io: Io,
+    cfg: Config,
+    stream: net.Stream,
+    /// Our own peer id, announced in the BEP 3 handshake we send.
+    self_peer_id: [id_len]u8,
+    /// The remote's locally-assigned id for `ut_gittorrent`, set after
+    /// the BEP 10 exchange (0 until then).
+    their_gittorrent_id: u8 = 0,
+    /// Our locally-assigned id for `ut_gittorrent` (constant).
+    our_gittorrent_id: u8 = 1,
+    closed: bool = false,
+
+    // Buffered stream wrappers. Conn is returned by value from
+    // dial/acceptInto, so the buffers are HEAP-OWNED: the Io.Reader /
+    // Io.Writer interfaces hold pointers into them, and those pointers
+    // must survive the struct copy. Buffers are freed in `close`.
+    /// Owned, allocated in `initSockIo`.
+    read_buf: []u8 = &.{},
+    /// Owned, allocated in `initSockIo`.
+    write_buf: []u8 = &.{},
+    sock_reader: net.Stream.Reader = undefined,
+    sock_writer: net.Stream.Writer = undefined,
+
+    /// After construction (i.e., on the caller's copy), attach the
+    /// buffered reader/writer. Call once.
+    fn initSockIo(self: *Conn) error{OutOfMemory}!void {
+        self.read_buf = try self.alloc.alloc(u8, sock_buf_len);
+        errdefer self.alloc.free(self.read_buf);
+        self.write_buf = try self.alloc.alloc(u8, sock_buf_len);
+        self.sock_reader = self.stream.reader(self.io, self.read_buf);
+        self.sock_writer = self.stream.writer(self.io, self.write_buf);
+    }
+
+    const sock_buf_len = 8192;
+
+    pub fn close(self: *Conn) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stream.close(self.io);
+        self.alloc.free(self.read_buf);
+        self.read_buf = &.{};
+        self.alloc.free(self.write_buf);
+        self.write_buf = &.{};
+    }
+
+    pub fn dial(
+        alloc: std.mem.Allocator,
+        io: Io,
+        cfg: Config,
+        addr: dht.Addr,
+        infohash: [id_len]u8,
+    ) ConnError!Conn {
+        const dest = net.IpAddress{ .ip4 = .{ .bytes = addr.ip, .port = addr.port } };
+        const stream = try net.IpAddress.connect(&dest, io, .{ .mode = .stream });
+        var conn = Conn{
+            .alloc = alloc,
+            .io = io,
+            .cfg = cfg,
+            .stream = stream,
+            .self_peer_id = makePeerId(io),
+        };
+        try conn.initSockIo();
+        errdefer conn.close();
+        try conn.exchangeHandshake(.{ .client = infohash });
+        try conn.exchangeExtensions();
+        return conn;
+    }
+
+    /// Server-side counterpart: the stream is already accepted; the
+    /// remote's handshake is read and verified against `expected_infohash`
+    /// before we answer.
+    pub fn acceptInto(
+        alloc: std.mem.Allocator,
+        io: Io,
+        cfg: Config,
+        stream: net.Stream,
+        expected_infohash: [id_len]u8,
+    ) ConnError!Conn {
+        var conn = Conn{
+            .alloc = alloc,
+            .io = io,
+            .cfg = cfg,
+            .stream = stream,
+            .self_peer_id = makePeerId(io),
+        };
+        try conn.initSockIo();
+        errdefer conn.close();
+        try conn.exchangeHandshake(.{ .server = expected_infohash });
+        try conn.exchangeExtensions();
+        return conn;
+    }
+
+    const HandshakeRole = union(enum) {
+        client: [id_len]u8, // infohash we are dialing for
+        server: [id_len]u8, // infohash we are supposed to receive
+    };
+
+    fn exchangeHandshake(self: *Conn, role: HandshakeRole) ConnError!void {
+        var hs_buf: [handshake_len]u8 = undefined;
+        switch (role) {
+            .client => |infohash| {
+                encodeHandshake(.{ .infohash = infohash, .peer_id = self.self_peer_id }, &hs_buf);
+                try self.writeAll(&hs_buf);
+                // The client must also verify the peer's handshake: a
+                // mismatched infohash is the seeders' way of refusing.
+                var remote: [handshake_len]u8 = undefined;
+                try self.readExact(&remote, self.cfg.handshake_timeout_ms);
+                const got = decodeHandshake(&remote) catch return error.HandshakeMalformed;
+                if (!std.mem.eql(u8, &got.infohash, &infohash)) return error.HandshakeMismatch;
+            },
+            .server => |expected| {
+                // Server reads first, validates, then answers.
+                var remote: [handshake_len]u8 = undefined;
+                try self.readExact(&remote, self.cfg.handshake_timeout_ms);
+                const got = decodeHandshake(&remote) catch return error.HandshakeMalformed;
+                if (!std.mem.eql(u8, &got.infohash, &expected)) return error.HandshakeMismatch;
+                encodeHandshake(.{ .infohash = got.infohash, .peer_id = self.self_peer_id }, &hs_buf);
+                try self.writeAll(&hs_buf);
+            },
+        }
+    }
+
+    fn exchangeExtensions(self: *Conn) ConnError!void {
+        {
+            var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const m_dict: bencode.Value = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+                .{ .key = @constCast("ut_gittorrent"), .val = .{ .int = self.our_gittorrent_id } },
+            }) };
+            const v_str = try arena.dupe(u8, self.cfg.client_name);
+            const dict: bencode.Value = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
+                .{ .key = @constCast("m"), .val = m_dict },
+                .{ .key = @constCast("v"), .val = .{ .str = v_str } },
+            }) };
+
+            var payload: std.ArrayList(u8) = .empty;
+            defer payload.deinit(arena);
+            try payload.append(arena, 0); // ext handshake carries local id 0
+            const bytes = try bencode.encode(arena, dict, false);
+            try payload.appendSlice(arena, bytes);
+
+            var frame_out: std.ArrayList(u8) = .empty;
+            defer frame_out.deinit(arena);
+            try appendFrame(arena, &frame_out, ext_msg_id, payload.items);
+            try self.writeAll(frame_out.items);
+        }
+        // Read the remote's BEP 10 handshake.
+        {
+            var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const frame = try self.readFrame(arena, self.cfg.handshake_timeout_ms);
+            const f = frame orelse return error.HandshakeMalformed;
+            if (f.msg_id != ext_msg_id) return error.HandshakeMalformed;
+            if (f.payload.len == 0 or f.payload[0] != 0) return error.HandshakeMalformed;
+
+            const dict = bencode.decode(arena, f.payload[1..]) catch return error.HandshakeMalformed;
+            const m = dictGet(dict, "m") orelse return error.NotSupported;
+            const their_id_val = dictGet(m, "ut_gittorrent") orelse return error.NotSupported;
+            if (their_id_val != .int) return error.NotSupported;
+            const their_id = std.math.cast(u8, their_id_val.int) orelse return error.NotSupported;
+            self.their_gittorrent_id = their_id;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Byte transport over the stream wrappers, with poll-based deadlines
+    // for reads. Writes are frame-bounded (max `pack_chunk_len` + small
+    // overhead); a select()-based writer with per-write deadlines lands
+    // with the M7 hardening pass.
+    // ------------------------------------------------------------------
+
+    fn nowMs(self: *Conn) i64 {
+        return Io.Timestamp.now(self.io, .awake).toMilliseconds();
+    }
+
+    fn remainingMs(self: *Conn, deadline: i64) error{Timeout}!i32 {
+        const left = deadline - self.nowMs();
+        if (left <= 0) return error.Timeout;
+        return @intCast(@min(left, std.math.maxInt(i32)));
+    }
+
+    fn waitReadable(self: *Conn, deadline: i64) ConnError!void {
+        const ms = self.remainingMs(deadline) catch return error.Timeout;
+        var fds = [_]posix.pollfd{.{ .fd = self.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+        const n = posix.poll(&fds, ms) catch return error.Io;
+        if (n == 0) return error.Timeout;
+        const rev = fds[0].revents;
+        if (rev & posix.POLL.IN == 0) {
+            return if (rev & posix.POLL.HUP != 0) error.Closed else error.Io;
+        }
+    }
+
+    /// Maps the stream wrapper's recorded socket error into our result.
+    fn mapSockRead(self: *Conn) ConnError {
+        const err = self.sock_reader.err orelse return error.Io;
+        return switch (err) {
+            error.Timeout => error.Timeout,
+            error.ConnectionResetByPeer, error.SocketUnconnected => error.Closed,
+            else => error.Io,
+        };
+    }
+
+    pub fn readExact(self: *Conn, buf: []u8, timeout_ms: u64) ConnError!void {
+        const deadline = self.nowMs() + @as(i64, @intCast(timeout_ms));
+        var off: usize = 0;
+        while (off < buf.len) {
+            if (self.sock_reader.interface.bufferedLen() == 0) {
+                try self.waitReadable(deadline);
+            }
+            const chunk = self.sock_reader.interface.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => return error.Closed,
+                error.ReadFailed => return self.mapSockRead(),
+            };
+            const take_len = @min(chunk.len, buf.len - off);
+            const taken = self.sock_reader.interface.take(take_len) catch return self.mapSockRead();
+            @memcpy(buf[off .. off + take_len], taken[0..take_len]);
+            off += take_len;
+        }
+    }
+
+    /// Frames are bounded, so a plain buffered write suffices for M3.
+    pub fn writeAll(self: *Conn, bytes: []const u8) ConnError!void {
+        self.sock_writer.interface.writeAll(bytes) catch |err| switch (err) {
+            error.WriteFailed => return self.mapSockWrite(),
+        };
+        self.sock_writer.interface.flush() catch return self.mapSockWrite();
+    }
+
+    fn mapSockWrite(self: *Conn) ConnError {
+        const err = self.sock_writer.err orelse return error.Io;
+        return switch (err) {
+            error.ConnectionResetByPeer, error.ConnectionRefused, error.SocketUnconnected, error.SocketNotBound => error.Closed,
+            else => error.Io,
+        };
+    }
+
+    /// BEP 3 framing: 4-byte big-endian length (excluding the prefix,
+    /// including the message id). A zero-length frame is a keepalive.
+    /// Returns null for keepalives.
+    pub fn readFrame(self: *Conn, arena: std.mem.Allocator, timeout_ms: u64) ConnError!?Frame {
+        if (self.closed) return error.Closed;
+        var len_buf: [4]u8 = undefined;
+        try self.readExact(&len_buf, timeout_ms);
+        const len = std.mem.readInt(u32, &len_buf, .big);
+        if (len == 0) return null; // keepalive
+        if (len - 1 > self.cfg.max_frame) return error.FrameTooLarge;
+        const payload_full = try arena.alloc(u8, len);
+        try self.readExact(payload_full, timeout_ms);
+        return .{ .msg_id = payload_full[0], .payload = payload_full[1..] };
+    }
+
+    pub fn sendFrame(self: *Conn, arena: std.mem.Allocator, msg_id: u8, payload: []const u8) ConnError!void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(arena);
+        try appendFrame(arena, &out, msg_id, payload);
+        try self.writeAll(out.items);
+    }
+
+    /// Sends one `ut_gittorrent` message: our local id byte + envelope.
+    pub fn sendGittorrent(self: *Conn, arena: std.mem.Allocator, value: bencode.Value) ConnError!void {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(arena);
+        try payload.append(arena, self.our_gittorrent_id);
+        const bytes = try bencode.encode(arena, value, false);
+        try payload.appendSlice(arena, bytes);
+        try self.sendFrame(arena, ext_msg_id, payload.items);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Shared KRPC-style dict access over bencode values
+// ---------------------------------------------------------------------------
+
+fn dictGet(v: bencode.Value, key: []const u8) ?bencode.Value {
+    if (v != .dict) return null;
+    for (v.dict) |kv| {
+        if (std.mem.eql(u8, kv.key, key)) return kv.val;
+    }
+    return null;
+}
+
+fn dictStr(v: bencode.Value, key: []const u8) ?[]const u8 {
+    const got = dictGet(v, key) orelse return null;
+    if (got != .str) return null;
+    return got.str;
+}
+
+// ---------------------------------------------------------------------------
+// Server role: answer `ask` by streaming a packfile
+// ---------------------------------------------------------------------------
+
+/// Where the seeder finds packfile bytes for a requested commit.
+/// M3 keeps this in-memory; M5 swaps in a streaming source backed by
+/// `git-upload-pack`.
+pub const PackSource = struct {
+    ctx: *anyopaque,
+    packFor: *const fn (ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?[]const u8,
+};
+
+/// Handles one connection to completion: expects an `ask`, streams the
+/// packfile as chunked extension frames plus a verified terminator,
+/// then keeps serving further `ask`s until the peer disconnects or a
+/// protocol error occurs.
+pub fn serveConn(self: *Conn, source: PackSource) ConnError!void {
+    var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    while (true) {
+        const frame = self.readFrame(arena, self.cfg.msg_timeout_ms) catch |err| switch (err) {
+            error.Closed => return, // peer disconnect: clean end of service
+            else => |e| return e,
+        };
+        const f = frame orelse continue; // keepalive
+        if (f.msg_id != ext_msg_id) continue; // uninterested in other msg types (M6: extended handshake refresh, etc.)
+        if (f.payload.len == 0) continue;
+        if (f.payload[0] != self.their_gittorrent_id) continue;
+
+        const dict = bencode.decode(arena, f.payload[1..]) catch return;
+        const envelope = dictGet(dict, "gittorrent") orelse return;
+        if (dictStr(envelope, "sha")) |sha_hex| {
+            var sha20: [id_len]u8 = undefined;
+            hexDecode(&sha20, sha_hex) catch return;
+            // The source owns the returned bytes; the wire layer only
+            // borrows them for the duration of this call.
+            const pack = source.packFor(source.ctx, sha_hex[0..hex_len]) orelse return; // unknown sha: drop (upstream ignores too)
+            try streamPack(self, pack);
+        }
+        // Other `gittorrent` keys are ignored the way upstream does.
+        // Per-arena churn is bounded: each datagram decodes and frees in
+        // the per-connection arena.
+    }
+}
+
+fn streamPack(self: *Conn, pack: []const u8) ConnError!void {
+    var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var off: usize = 0;
+    while (off < pack.len) {
+        const chunk_len = @min(self.cfg.pack_chunk_len, pack.len - off);
+        try self.sendGittorrent(arena, try packChunkPayload(arena, pack[off .. off + chunk_len]));
+        off += chunk_len;
+        _ = arena_state.reset(.retain_capacity);
+    }
+
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(pack, &digest, .{});
+    var sha_hex: [hex_len]u8 = undefined;
+    hexEncode(&sha_hex, &digest);
+    try self.sendGittorrent(arena, try packEndPayload(arena, .{
+        .sha1_hex = sha_hex,
+        .size = pack.len,
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// Client role: ask for a commit, reassemble the packfile
+// ---------------------------------------------------------------------------
+/// Sends `ask` for `sha_hex` and consumes the streamed pack. Returns the
+/// packfile bytes (caller owns) after verifying the terminator's sha1.
+pub fn requestPack(
+    self: *Conn,
+    sha_hex: *const [hex_len]u8,
+    out: *std.ArrayList(u8),
+) ConnError!void {
+    var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try self.sendGittorrent(arena, try askPayload(arena, sha_hex));
+
+    var expected_bytes: ?usize = null;
+    var expected_sha1_hex: ?[hex_len]u8 = null;
+    var done = false;
+    while (!done) {
+        const frame = try self.readFrame(arena, self.cfg.msg_timeout_ms);
+        const f = frame orelse continue; // keepalive
+        if (f.msg_id != ext_msg_id) continue;
+        if (f.payload.len == 0) continue;
+        if (f.payload[0] != self.their_gittorrent_id) continue;
+
+        const dict = bencode.decode(arena, f.payload[1..]) catch return error.ProtocolMalformed;
+        const envelope = dictGet(dict, "gittorrent") orelse return error.ProtocolMalformed;
+        if (dictStr(envelope, "infoHash") != null) {
+            // Real torrent path: arrives with the M6 piece engine.
+            return error.NotSupported;
+        }
+        if (dictGet(envelope, "pack")) |chunk| {
+            if (chunk != .str) return error.ProtocolMalformed;
+            if (out.items.len + chunk.str.len > self.cfg.max_pack_bytes) return error.SizeLimit;
+            try out.appendSlice(self.alloc, chunk.str);
+        } else if (dictGet(envelope, "packEnd")) |end| {
+            if (end != .dict) return error.ProtocolMalformed;
+            const sha1_hex = dictStr(end, "sha1") orelse return error.ProtocolMalformed;
+            var expected: [hex_len]u8 = undefined;
+            if (sha1_hex.len != hex_len) return error.ProtocolMalformed;
+            @memcpy(&expected, sha1_hex);
+            expected_sha1_hex = expected;
+            const size_val = dictGet(end, "size") orelse return error.ProtocolMalformed;
+            if (size_val != .int or size_val.int < 0) return error.ProtocolMalformed;
+            expected_bytes = @intCast(size_val.int);
+            done = true;
+        } else {
+            // Unknown gittorrent key: upstream ignores extras; so do we.
+        }
+        _ = arena_state.reset(.retain_capacity);
+    }
+
+    if (out.items.len != expected_bytes.?) return error.SizeLimit;
+    var digest: [id_len]u8 = undefined;
+    std.crypto.hash.Sha1.hash(out.items, &digest, .{});
+    var got_hex: [hex_len]u8 = undefined;
+    hexEncode(&got_hex, &digest);
+    if (!std.mem.eql(u8, &got_hex, &expected_sha1_hex.?)) return error.HashMismatch;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn wireHex(bytes: *const [8]u8, out: *[8 * 2]u8) void {
+    const digits = "0123456789abcdef";
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0xf];
+    }
+}
+
+test "handshake codec roundtrip and flags" {
+    var infohash: [id_len]u8 = [_]u8{0x2a} ++ [_]u8{0} ** 19;
+    const peer_id = makePeerId(testing.io);
+    var bytes: [handshake_len]u8 = undefined;
+    encodeHandshake(.{ .infohash = infohash, .peer_id = peer_id }, &bytes);
+    try testing.expectEqual(@as(u8, 19), bytes[0]);
+    try testing.expectEqualStrings(protocol_name, bytes[1..20]);
+    try testing.expect(bytes[25] & 0x10 != 0); // BEP 10 capable
+    try testing.expect(bytes[20] & 0x01 != 0); // DHT capable
+    const got = try decodeHandshake(&bytes);
+    try testing.expectEqualSlices(u8, &infohash, &got.infohash);
+    try testing.expectEqualStrings(&peer_id, &got.peer_id);
+
+    infohash[0] ^= 0xff;
+    var bad: [handshake_len]u8 = undefined;
+    encodeHandshake(.{ .infohash = infohash, .peer_id = peer_id }, &bad);
+    bad[0] = 17; // wrong length byte
+    try testing.expectError(error.HandshakeMalformed, decodeHandshake(&bad));
+}
+
+test "frame and envelope codecs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out: std.ArrayList(u8) = .empty;
+    try appendFrame(arena, &out, ext_msg_id, "hi");
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 3, ext_msg_id, 'h', 'i' }, out.items);
+    try appendKeepalive(arena, &out);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, out.items[7..]);
+
+    // ask envelope decodes as {gittorrent: {sha: <40 hex>}}
+    var sha20: [id_len]u8 = [_]u8{0xcd} ++ [_]u8{7} ** 19;
+    var sha_hex: [hex_len]u8 = undefined;
+    hexEncode(&sha_hex, &sha20);
+    const ask = try askPayload(arena, &sha_hex);
+    const bytes = try bencode.encode(arena, ask, false);
+    const v = try bencode.decode(arena, bytes);
+    const gt = dictGet(v, "gittorrent").?;
+    try testing.expectEqualStrings(&sha_hex, dictStr(gt, "sha").?);
+
+    try hexDecode(&sha20, &sha_hex);
+    try testing.expectEqual(@as(u8, 0xcd), sha20[0]);
+
+    const packed_end = try packEndPayload(arena, .{ .sha1_hex = sha_hex, .size = 4096 });
+    const end_bytes = try bencode.encode(arena, packed_end, false);
+    const ev = try bencode.decode(arena, end_bytes);
+    const gt_end = dictGet(ev, "gittorrent").?;
+    const inner = dictGet(gt_end, "packEnd").?;
+    try testing.expectEqualStrings(&sha_hex, dictStr(inner, "sha1").?);
+    try testing.expectEqual(@as(i64, 4096), dictGet(inner, "size").?.int);
+}
+
+const SrcCtx = struct {
+    pack: []const u8,
+    calls: usize = 0,
+};
+
+fn srcPackFor(ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?[]const u8 {
+    const self: *SrcCtx = @ptrCast(@alignCast(ctx));
+    // The test asks for one specific commit; hash strings arrive as
+    // ASCII hex, so decode before comparing raw bytes.
+    var raw: [id_len]u8 = undefined;
+    hexDecode(&raw, sha_hex) catch return null;
+    if (raw[0] != 0xcd) return null;
+    self.calls += 1;
+    return self.pack;
+}
+
+fn acceptServe(
+    io: Io,
+    alloc: std.mem.Allocator,
+    server: *net.Server,
+    infohash: [id_len]u8,
+    src_ctx: *SrcCtx,
+    result: *?ConnError,
+) void {
+    const stream = server.accept(io) catch {
+        return; // the thread's result stays null; the client dial times out
+    };
+    var conn = Conn.acceptInto(alloc, io, .{ .msg_timeout_ms = 2_000 }, stream, infohash) catch |e| {
+        result.* = e;
+        stream.close(io);
+        return;
+    };
+    defer conn.close();
+    serveConn(&conn, .{ .ctx = src_ctx, .packFor = srcPackFor }) catch |e| {
+        result.* = e;
+    };
+}
+
+test "two nodes: a real git packfile crosses the peer wire" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    // Stand up a real git repository and pack its history.
+    var dir_name_buf: [64]u8 = undefined;
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    var hex_buf: [16]u8 = undefined;
+    wireHex(&rnd, &hex_buf);
+    const dir_name = try std.fmt.bufPrint(&dir_name_buf, "tmp-m3-{s}", .{hex_buf[0..12]});
+    const fs = std.Io.Dir.cwd();
+    try fs.createDirPath(io, dir_name);
+    var deleted = false;
+    defer {
+        if (!deleted) fs.deleteTree(io, dir_name) catch {};
+    }
+
+    const run_step = struct {
+        fn gitRun(gpa: std.mem.Allocator, io_arg: Io, argv: []const []const u8) !void {
+            const res = try std.process.run(gpa, io_arg, .{ .argv = argv });
+            defer gpa.free(res.stdout);
+            defer gpa.free(res.stderr);
+            switch (res.term) {
+                .exited => |code| if (code != 0) {
+                    std.debug.print("git failed: {s}\n", .{res.stderr});
+                    return error.GitFailed;
+                },
+                else => return error.GitFailed,
+            }
+        }
+    }.gitRun;
+
+    try run_step(alloc, io, &.{ "git", "init", "-q", dir_name });
+    try run_step(alloc, io, &.{ "git", "-C", dir_name, "config", "user.email", "t@example.com" });
+    try run_step(alloc, io, &.{ "git", "-C", dir_name, "config", "user.name", "gt-test" });
+    const file_path = try std.fmt.allocPrint(alloc, "{s}/f.txt", .{dir_name});
+    defer alloc.free(file_path);
+    {
+        const f = try fs.createFile(io, file_path, .{ .truncate = true });
+        defer f.close(io);
+        const payload = "peer-wire round trip content\n";
+        try std.Io.File.writeStreamingAll(f, io, payload);
+    }
+    try run_step(alloc, io, &.{ "git", "-C", dir_name, "add", "f.txt" });
+    try run_step(alloc, io, &.{ "git", "-C", dir_name, "commit", "-q", "-m", "m3 fixture" });
+    try run_step(alloc, io, &.{ "git", "-C", dir_name, "repack", "-adf" });
+
+    // Locate the pack+idx pair that repack produced.
+    const pack_dir_path = try std.fmt.allocPrint(alloc, "{s}/.git/objects/pack", .{dir_name});
+    defer alloc.free(pack_dir_path);
+    var pack_name: ?[]u8 = null;
+    defer if (pack_name) |p| alloc.free(p);
+    {
+        var pack_dir = try fs.openDir(io, pack_dir_path, .{ .iterate = true });
+        defer pack_dir.close(io);
+        var it = pack_dir.iterate();
+        while (try it.next(io)) |e| {
+            if (e.kind != .file) continue;
+            if (std.mem.endsWith(u8, e.name, ".pack")) {
+                pack_name = try alloc.dupe(u8, e.name);
+                break;
+            }
+        }
+    }
+    const pack_name_ptr = pack_name orelse return error.TestUnexpectedResult;
+    const pack_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pack_dir_path, pack_name_ptr });
+    defer alloc.free(pack_path);
+    const pack_file = try fs.openFile(io, pack_path, .{ .mode = .read_only });
+    defer pack_file.close(io);
+    var pack_reader = pack_file.reader(io, &.{});
+    const pack = try pack_reader.interface.allocRemaining(alloc, .limited(16 * 1024 * 1024));
+    defer alloc.free(pack);
+    try testing.expect(pack.len > 0);
+
+    // The rendezvous infohash is some commit SHA; GitTorrent dials with
+    // it in the handshake and asks for its hex form over the extension.
+    var sha20: [id_len]u8 = undefined;
+    io.random(&sha20);
+    sha20[0] = 0xcd; // the test's pack source recognizes this marker byte
+    var sha_hex: [hex_len]u8 = undefined;
+    hexEncode(&sha_hex, &sha20);
+
+    var addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var server = try net.IpAddress.listen(&addr, io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port: u16 = switch (server.socket.address) {
+        .ip4 => |ip4| ip4.port,
+        .ip6 => return error.AddressFamilyUnsupported,
+    };
+
+    var src_ctx = SrcCtx{ .pack = pack };
+    var serve_result: ?ConnError = null;
+    const server_thread = try std.Thread.spawn(.{}, acceptServe, .{ io, alloc, &server, sha20, &src_ctx, &serve_result });
+
+    var conn = Conn.dial(alloc, io, .{ .msg_timeout_ms = 2_000 }, .{
+        .ip = .{ 127, 0, 0, 1 },
+        .port = port,
+    }, sha20) catch |e| {
+        server_thread.join();
+        return e;
+    };
+    defer conn.close();
+
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(alloc);
+    try requestPack(&conn, &sha_hex, &received);
+    conn.close(); // end of service: the seeder observes EOF, not a timeout
+    server_thread.join();
+
+    try testing.expectEqual(@as(usize, 1), src_ctx.calls);
+    if (serve_result) |e| {
+        // serveConn ends with error.Closed when the client disconnects;
+        // anything else is a failure worth re-raising.
+        if (e != error.Closed) return e;
+    }
+
+    // Git-level verification of the transferred packfile.
+    const recv_dir = try std.fmt.allocPrint(alloc, "{s}-recv", .{dir_name});
+    defer alloc.free(recv_dir);
+    try run_step(alloc, io, &.{ "git", "init", "-q", recv_dir });
+    const recv_pack_path = try std.fmt.allocPrint(alloc, "{s}/received.pack", .{recv_dir});
+    defer alloc.free(recv_pack_path);
+    {
+        const f = try fs.createFile(io, recv_pack_path, .{ .truncate = true });
+        defer f.close(io);
+        try std.Io.File.writeStreamingAll(f, io, received.items);
+    }
+    // index-pack derives an .idx; --verify then confirms consistency.
+    try run_step(alloc, io, &.{ "git", "index-pack", recv_pack_path });
+    try run_step(alloc, io, &.{ "git", "index-pack", "--verify", recv_pack_path });
+
+    deleted = true;
+    fs.deleteTree(io, dir_name) catch {};
+    fs.deleteTree(io, recv_dir) catch {};
+}

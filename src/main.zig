@@ -74,6 +74,7 @@ test {
     // Pull in modules so their unit tests run with `zig build test`.
     _ = bencode;
     _ = @import("dht.zig");
+    _ = @import("wire.zig");
     // The library root runs the same test corpus from the lib entry.
     _ = @import("lib.zig");
 }
