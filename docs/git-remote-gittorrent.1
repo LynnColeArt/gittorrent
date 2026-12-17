@@ -1,0 +1,24 @@
+.TH GIT-REMOTE-GITTORRENT 1 "2026" "gittorrent-zig" "User Commands"
+.SH NAME
+git-remote-gittorrent \- git remote helper: fetch over GitTorrent
+.SH SYNOPSIS
+.B gittorrent://<user-key>/<repo>
+(registered automatically by git as
+.B gittorrent-remote
+helper when this binary is on PATH)
+.SH DESCRIPTION
+Implements git's v1 remote-helper dialect (capabilities/list/fetch).
+References are resolved through the signed BEP 44 user profile; objects
+travel as a sha1-verified BitTorrent torrent over the peer wire, then
+land via
+.B git index-pack
+in the clone's object store.
+.SH ENVIRONMENT
+.TP
+.B GT_BOOTSTRAP
+Comma-separated DHT bootstrap nodes, ip:port. Required to join the
+swarm (the e2e harness points it at a local gittorrentd).
+.SH EXAMPLES
+.IP
+GIT_BOOTSTRAP=127.0.0.1:4444 git clone gittorrent://565b1905/src\\n
+(with the full 40-char user key)

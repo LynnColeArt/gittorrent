@@ -1,0 +1,43 @@
+.TH GITTORRENTD 1 "2026" "gittorrent-zig" "User Commands"
+.SH NAME
+gittorrentd \- serve local git repositories over GitTorrent
+.SH SYNOPSIS
+.B gittorrentd
+.SH DESCRIPTION
+Scans \fBGT_ROOT\fP for repositories carrying a
+.B git-daemon-export-ok
+marker, announces their HEAD commits on the BitTorrent mainline DHT,
+publishes an ed25519-signed, BEP 44-sharded user profile, and serves
+packfiles over the GitTorrent peer wire. Only repos with the marker are
+announced; nothing is advertised without explicit opt-in.
+.SH ENVIRONMENT
+.TP
+.B GT_ROOT
+Directory to scan (default: .).
+.TP
+.B GT_STATE_FILE
+Sequence-number store for BEP 44 mutable items (default:
+.I .gt-seqs.txt
+).
+.TP
+.B GT_IDENTITY_FILE
+32-byte ed25519 master seed; created on first run (default:
+.I .gt-identity
+).
+.TP
+.B GT_BOOTSTRAP
+Comma-separated DHT bootstrap nodes, ip:port.
+.TP
+.B GT_DHT_PORT / GT_PEER_PORT
+UDP DHT / TCP peer-wire listen ports (defaults: ephemeral).
+.SH OUTPUT
+The daemon prints discovery lines on stdout:
+.B dht-port <n>
+,
+.B user-key <40 hex>
+(and when serving):
+.B serving
+. Clone published repos with
+.B git clone gittorrent://<user-key>/<repo>
+with git-remote-gittorrent on PATH and GT_BOOTSTRAP pointing at this
+daemon's DHT port.

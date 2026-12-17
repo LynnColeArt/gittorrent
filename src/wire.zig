@@ -55,6 +55,9 @@ pub const Config = struct {
     max_frame: usize = 64 * 1024,
     /// v0.x direct-pack chunk size.
     pack_chunk_len: usize = 16 * 1024,
+    /// Per-write deadline on peer-wire writes (each frame is bounded,
+    /// and each flush waits for writability under this deadline).
+    write_timeout_ms: u64 = 5_000,
     /// Hard cap on one transferred packfile.
     max_pack_bytes: usize = 256 * 1024 * 1024,
     /// Client string advertised in the BEP 10 `v` field.
@@ -466,12 +469,27 @@ pub const Conn = struct {
         }
     }
 
-    /// Frames are bounded, so a plain buffered write suffices for M3.
+    /// Bounded writes: wait for writability under the write deadline,
+    /// then push one buffer-sized chunk and flush. `Io.Writer` exposes
+    /// no per-operation timeout, so this poll guard is the deadline
+    /// mechanism (a full kernel buffer against a dead peer cannot park
+    /// us beyond `write_timeout_ms`).
     pub fn writeAll(self: *Conn, bytes: []const u8) ConnError!void {
-        self.sock_writer.interface.writeAll(bytes) catch |err| switch (err) {
-            error.WriteFailed => return self.mapSockWrite(),
-        };
-        self.sock_writer.interface.flush() catch return self.mapSockWrite();
+        const deadline = self.nowMs() + @as(i64, @intCast(self.cfg.write_timeout_ms));
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const ms = self.remainingMs(deadline) catch return error.Timeout;
+            var fds = [_]posix.pollfd{.{ .fd = self.stream.socket.handle, .events = posix.POLL.OUT, .revents = 0 }};
+            const n = posix.poll(&fds, ms) catch return error.Io;
+            if (n == 0) return error.Timeout;
+            if (fds[0].revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) return error.Closed;
+            const chunk_len = @min(bytes.len - off, self.write_buf.len);
+            self.sock_writer.interface.writeAll(bytes[off .. off + chunk_len]) catch |err| switch (err) {
+                error.WriteFailed => return self.mapSockWrite(),
+            };
+            self.sock_writer.interface.flush() catch return self.mapSockWrite();
+            off += chunk_len;
+        }
     }
 
     fn mapSockWrite(self: *Conn) ConnError {

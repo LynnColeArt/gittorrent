@@ -75,4 +75,9 @@ pub fn build(b: *std.Build) void {
     const bench_run = b.addSystemCommand(&.{ "sh", "tools/bench.sh" });
     bench_run.step.dependOn(b.getInstallStep());
     bench.dependOn(&bench_run.step);
+
+    const release = b.step("release", "Install ReleaseFast binaries via tools/release.sh");
+    const release_run = b.addSystemCommand(&.{ "sh", "tools/release.sh" });
+    release_run.step.dependOn(b.getInstallStep());
+    release.dependOn(&release_run.step);
 }
