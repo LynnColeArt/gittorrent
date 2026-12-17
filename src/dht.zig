@@ -646,9 +646,17 @@ pub const Dht = struct {
             ok += 1;
         }
         // Self-record: this node keeps serving the hash whether or not
-        // any DHT peer was reachable.
+        // any DHT peer was reachable. When bound unspecified (0.0.0.0)
+        // the loopback address is what peers on this host can dial;
+        // multi-node deployments announce via the observed peer path
+        // (storePeer records the sender's source ip) or configure the
+        // public address explicitly (M7).
+        const self_ip: [4]u8 = if (std.mem.eql(u8, &self.self_addr.ip, &[_]u8{ 0, 0, 0, 0 }))
+            .{ 127, 0, 0, 1 }
+        else
+            self.self_addr.ip;
         self.storePeer(infohash, .{
-            .addr = .{ .ip = self.self_addr.ip, .port = port },
+            .addr = .{ .ip = self_ip, .port = port },
             .added_ms = nowMs(self.io),
         });
         return ok;

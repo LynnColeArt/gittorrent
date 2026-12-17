@@ -23,6 +23,7 @@ const wire = @import("wire.zig");
 const bep44 = @import("bep44.zig");
 const profile_mod = @import("profile.zig");
 const packdriver = @import("packdriver.zig");
+const metainfo_mod = @import("metainfo.zig");
 
 pub const Options = struct {
     root: []const u8,
@@ -78,10 +79,11 @@ pub const Daemon = struct {
         self.dht.deinit();
     }
 };
-/// In-memory pack cache entry.
+/// In-memory pack cache entry (with the M6 metainfo once built).
 const CacheEntry = struct {
     sha_hex: [40]u8,
     pack: []u8,
+    meta: ?metainfo_mod.Metainfo = null,
 };
 
 pub const DaemonError = wire.ConnError || packdriver.DriverError || profile_mod.Error || error{ OutOfMemory, Io };
@@ -282,19 +284,55 @@ pub fn run(d: *Daemon, bootstraps: []const dht_mod.Addr) !void {
 /// `git pack-objects --stdout --revs`, then caches (FIFO, bounded).
 fn packSourceFor(ctx: *anyopaque, sha_hex: *const [40]u8) ?[]const u8 {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
-
+    _ = ensureCachedPack(d, sha_hex);
     for (d.cache.items) |entry| {
         if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) return entry.pack;
     }
-    const dir = d.announced.get(sha_hex.*) orelse return null;
-    _ = hexDecode20; // the driver takes the same hex string the wire uses
-    const pack = packdriver.packFor(d.alloc, d.io, dir, sha_hex) catch return null;
-    if (d.cache.items.len >= 8) {
-        const oldest = d.cache.orderedRemove(0);
-        d.alloc.free(oldest.pack);
+    return null;
+}
+
+/// LRU-ish: builds the pack for `sha_hex` and its metainfo, caches.
+fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
+    for (d.cache.items) |*entry| {
+        if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) return entry;
     }
-    d.cache.append(d.alloc, .{ .sha_hex = sha_hex.*, .pack = pack }) catch return pack;
-    return pack;
+    const dir = d.announced.get(sha_hex.*) orelse return null;
+    const pack = packdriver.packFor(d.alloc, d.io, dir, sha_hex) catch return null;
+    var name_buf: [64]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "gt-{s}.pack", .{sha_hex[0..12]}) catch "pack";
+    const meta = metainfo_mod.build(d.alloc, name, pack, metainfo_mod.default_piece_len) catch null;
+    if (d.cache.items.len >= 8) {
+        var oldest = d.cache.orderedRemove(0);
+        d.alloc.free(oldest.pack);
+        if (oldest.meta) |*m| m.free(d.alloc);
+    }
+    d.cache.append(d.alloc, .{ .sha_hex = sha_hex.*, .pack = pack }) catch return null;
+    const new_entry = &d.cache.items[d.cache.items.len - 1];
+    new_entry.meta = meta;
+    return new_entry;
+}
+
+/// The M6 torrent source: matches a pack-torrent connection's
+/// rendezvous infohash against the cached metainfo entries.
+fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.TorrentPack {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    for (d.cache.items) |*entry| {
+        const m = entry.meta orelse continue;
+        if (std.mem.eql(u8, &m.infohash, infohash)) {
+            return .{ .bytes = entry.pack, .info_bencoded = m.info_bencoded };
+        }
+    }
+    return null;
+}
+
+/// sendTorrent for `sha_hex`: builds/caches the pack + metainfo.
+fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    const entry_ptr = ensureCachedPack(d, sha_hex) orelse return null;
+    const m = entry_ptr.meta orelse return null;
+    var ih_hex: [40]u8 = undefined;
+    encodeHex40(&ih_hex, &m.infohash);
+    return .{ .infohash_hex = ih_hex, .info_bencoded = m.info_bencoded, .bytes = entry_ptr.pack };
 }
 
 /// Accept loop; call on a dedicated thread (or inline for tests).
@@ -313,13 +351,27 @@ pub fn serveLoop(d: *Daemon) void {
             stream.close(d.io);
             continue;
         };
-        serveConnIgnoring(&conn, d);
+        // A pack-torrent connection carries the pack's real infohash;
+        // commit-sha connections carry the announce rendezvous key.
+        const is_torrent = blk: {
+            const src = wire.TorrentSource{ .ctx = d, .packForInfohash = torrentSourceForInfohash };
+            break :blk src.packForInfohash(src.ctx, &conn.rendezvous_infohash) != null;
+        };
+        if (is_torrent) {
+            wire.serveTorrentConn(&conn, .{ .ctx = d, .packForInfohash = torrentSourceForInfohash }) catch {};
+        } else {
+            serveConnIgnoring(&conn, d);
+        }
         conn.close();
     }
 }
 
 fn serveConnIgnoring(conn: *wire.Conn, d: *Daemon) void {
-    _ = wire.serveConn(conn, .{ .ctx = d, .packFor = packSourceFor }) catch {};
+    _ = wire.serveConn(conn, .{
+        .ctx = d,
+        .packFor = packSourceFor,
+        .torrentFor = torrentForSha,
+    }) catch {};
 }
 
 /// Signals the accept loop to stop and wakes the blocked accept with a

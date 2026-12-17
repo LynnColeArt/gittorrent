@@ -68,12 +68,12 @@ while :; do
     attempt=$((attempt + 1))
     if [ "$attempt" -gt 3 ]; then
         echo "E2E FAIL: clone did not succeed"
-        cat "$ROOT/clone.log"
+        cat "$ROOT"/clone-attempt-*.log 2>/dev/null; echo "--- helper stderr:"; cat "$ROOT/stderr.log" 2>/dev/null | tail -6
         exit 1
     fi
     GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" \
     PATH="$BIN:$PATH" \
-    git clone "gittorrent://$USER_KEY/src-repo" "$ROOT/dst" > "$ROOT/clone.log" 2>&1 && break
+    git clone "gittorrent://$USER_KEY/src-repo" "$ROOT/dst" > "$ROOT/clone-attempt-$attempt.log" 2>&1 && break
     rm -rf "$ROOT/dst"
     sleep 0.5
 done
