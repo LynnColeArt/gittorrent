@@ -65,10 +65,9 @@ mapped to a disposition. Items land in the milestone that fits them.
   metadata over the negotiated extension, compact IPv6.
   *Accept:* seeded pack torrent downloads piece-by-piece to a
   byte-identical file with verified infohash.
-- **MB — benchmarks**: binary size, idle RSS, startup latency
-  (`time -v` harness), concurrent connection scaling, RSS growth over a
-  long idle DHT session. Baselines recorded in `docs/BENCHMARKS.md`
-  from the first numbers onward.
+- **MB — benchmarks** (done, `zig build bench`): binary size, startup
+  latency, idle RSS recorded in `docs/BENCHMARKS.md`; the RSS-delta
+  under serving load part keeps the "later pass" note.
 - **M7 — hardening & polish**: config file (`rc`-equivalent), opt-in
   logging, timeouts/limits audit, fsync-on-write for received packs,
   man pages, release pipeline, `v0.1.0` tag; then delete the study work

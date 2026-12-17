@@ -12,24 +12,29 @@ works through git's remote-helper mechanism.
 
 ## Status
 
-| Component                  | Upstream (JS)                              | Zig port                              |
-| -------------------------- | ------------------------------------------ | ------------------------------------- |
-| bencode                    | transitive npm deps                        | done (`src/bencode.zig`, M1)          |
-| CLI skeleton               | two node scripts                           | done (`src/main.zig`)                 |
-| DHT core (BEP-5 KRPC)      | `bittorrent-dht` (cjb `dht-store` fork)    | planned (M2)                          |
-| mutable profile store      | `dht-store` + `elliptic` (ed25519)         | planned (M4)                          |
-| peer wire + `ut_gittorrent`| `bittorrent-protocol`, `bittorrent-swarm`  | planned (M3)                          |
-| packfile transfer          | `webtorrent` piece engine                  | planned (M6)                          |
-| git plumbing glue          | subprocess `git-upload-pack`/`index-pack`  | planned (M5)                          |
-| username registry          | Bitcoin OP_RETURN (described, unimplemented upstream) | out of scope               |
+| Component                  | Upstream (JS)                              | Zig port                                   |
+| -------------------------- | ------------------------------------------ | ------------------------------------------ |
+| bencode                    | transitive npm deps                        | done, fuzz + differential vectors (M1)     |
+| CLI                        | two node scripts                           | done (`src/main.zig`)                      |
+| DHT core (BEP-5 KRPC)      | `bittorrent-dht` (cjb `dht-store` fork)    | done, two-node integration (M2)            |
+| mutable profile store      | `dht-store` + `elliptic` (ed25519)         | done, sharded + persisted seq (M4)         |
+| peer wire + `ut_gittorrent`| `bittorrent-protocol`, `bittorrent-swarm`  | done (`src/wire.zig`, M3)                  |
+| packfile transfer          | `webtorrent` piece engine                  | **v0.x direct pack stream done (M3);
+piece engine metainfo path planned (M6)** |
+| daemon                     | `gittorrentd`                              | done (`src/daemon.zig`, M5)                |
+| git remote helper          | `git-remote-gittorrent`                    | done (`src/helper.zig`, M5)                |
+| git plumbing glue          | subprocess `git ls-remote`/`index-pack`    | done (`src/packdriver.zig`, M5)            |
+| username registry          | Bitcoin OP_RETURN (described, unimplemented upstream) | out of scope                     |
 
 ## Build
 
 Requires Zig 0.16.0.
 
 ```
-zig build          # builds zig-out/bin/gt
-zig build test     # runs unit tests
+zig build          # builds gt + gittorrentd + git-remote-gittorrent
+zig build test     # runs unit tests (22, incl. two-node DHT/wire integrations)
+zig build e2e      # real daemon + real `git clone gittorrent://...`
+zig build bench    # baseline benchmarks (docs/BENCHMARKS.md)
 ```
 
 ## Docs

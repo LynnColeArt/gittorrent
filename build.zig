@@ -70,4 +70,9 @@ pub fn build(b: *std.Build) void {
     const e2e_run = b.addSystemCommand(&.{ "sh", "e2e.sh" });
     e2e_run.step.dependOn(b.getInstallStep());
     e2e.dependOn(&e2e_run.step);
+
+    const bench = b.step("bench", "Baseline benchmark harness (sizes, startup, idle RSS)");
+    const bench_run = b.addSystemCommand(&.{ "sh", "tools/bench.sh" });
+    bench_run.step.dependOn(b.getInstallStep());
+    bench.dependOn(&bench_run.step);
 }
