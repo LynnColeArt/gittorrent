@@ -1,0 +1,110 @@
+# Research: Hubnot as an integration target for the gittorrent-zig core
+
+Status: research note, 2026-12-17. Inputs: the original Go
+implementation (`~/projects/hubnot`, v0.1.0-beta.3), the independent
+Zig port (`~/projects/hubnot-zig`, wire-compatible with Go @
+`51872db`), and this repo's library surface (`src/lib.zig`).
+
+## What Hubnot is
+
+Hubnot ("the decentralization of *collaboration*") is a Git-based
+collaboration protocol: signed issues, proposals, review threads,
+governance decisions, CI runs, signed memory, artifacts — all stored as
+**append-only, Ed25519-signed Git histories per actor** under
+`refs/hn/actors/<fingerprint>` plus family namespaces
+(`refs/hn/memory/*`, `refs/hn/proposals/*`, …). Key property: **there is
+no Hubnot service, database or forge dependency** — an ordinary Git
+remote transports both code and collaboration facts. Private keys live
+under `.git/hn/` and are never pushed.
+
+Transport seam (both implementations): plain `git push --atomic` /
+`git fetch --atomic -- <remote>` invocations with explicit
+`refs/hn/...` refspecs (Zig: `src/sync.zig:478,624`; Go:
+`internal/gitpublish/push.go:76`). That is the entire external
+transport protocol.
+
+## Why the gittorrent core fits this seam unusually well
+
+1. **Identity overlap.** Hubnot actors are Ed25519; our BEP 44 items
+   are Ed25519 (`std.crypto.sign.Ed25519` on both sides, Zig 0.16.0 in
+   both projects). A Hubnot actor → BEP 44 mutable-item mapping
+   (item key = sha1(actor-published key)) is the natural discovery
+   layer: "which swarm serves this actor's facts".
+2. **The remote-helper is already Hubnot-compatible.** git's v1 helper
+   dialect treats `gittorrent://…` as just another remote. Our helper
+   already lists and fetches *arbitrary ref names* (`refs/hn/*`),
+   delivering objects via `git index-pack` — the collaboration facts
+   ride the same path as code, exactly like any git remote. No Hubnot
+   fact machinery changes.
+3. **Both projects already support SHA-1 and SHA-256 repositories**
+   (hubnot-zig exercises both). GitTorrent's *announce rendezvous*
+   (commit-sha-as-infohash) is the only 20-byte-bound piece; the M6
+   pack-torrent infohash is content-derived and hash-flexible. SHA-256
+   repos use the rendezvous-key design noted as an open question in
+   STUDY.md §6 — the piece layer needs nothing.
+4. **Philosophical match.** Hubnot explicitly rejects provider
+   dependencies; a peer-to-peer remote (each collaborator runs a small
+   `gittorrentd` seeding their repository: code + `refs/hn/*`) removes
+   the last central component instead of adding a forge API. The
+   BitTorrent DHT *is* the missing "no service" discovery+transfer
+   layer.
+
+## Feasibility verdict: YES — in three tiers
+
+**T0 — drop-in fetch (hours, mostly config).** Put
+`git-remote-gittorrent` on PATH; add a `gittorrent://` remote to a
+Hubnot clone. `hn <anything>` that fetches/filters refs already works
+through git. Caveat: profile-mode URLs (`gittorrent://<key>/<repo>`)
+currently advertise only HEAD/`heads/*` in the M5 profile; the daemon
+must include `refs/hn/*` in the advertised profile entry (small
+addition to `daemon.zig` scan + `profile.zig` schema, backward
+compatible through the shard chain). The `.git` passthrough branch of
+the helper lists every ref already.
+
+**T1 — peer-seeded collaboration facts (a real project, 1–2
+milestones).** Each Hubnot actor's device runs `gittorrentd` rooted at
+the repo, announces `refs/hn/*` commit SHAs, and self-publishes a BEP 44
+profile shard set keyed by (a derivative of) the actor's Ed25519
+identity. Then `refs/hn/actors/<fingerprint>` chains are discoverable
+by actor, not by forge URL. Integration surface: a config/env surface
+already exists (`GT_*`), plus a documented mapping table in the
+profile's `repositories` schema (e.g. repo entry per actor chain).
+No changes to fact formats — facts remain exact-byte git histories.
+
+**T2 — push path (the honest gap).** Upstream GitTorrent never
+implemented a write side; Hubnot's `sync` is bidirectional. Options:
+(a) pull-based replication (each node seeds its own facts; peers pull;
+   fits "no service" and Hubnot's selection-based sync), which works
+   *today* with T0/T1 for the fetch direction;
+(b) a real push wire extension (signed publication snapshots already
+   exist as a Hubnot concept — `internal/gitpublish` creates
+   `refs/hn/publication-snapshots/*` before pushing; a gittorrent
+   "publish" would exchange snapshot packs peer-to-peer and let the
+   receiving side verify + adopt). Option (b) is the large one and
+   should be its own design document after T1 evidence exists.
+
+## Risks and caveats
+
+- hubnot-zig is *not* the original (Go is); "original" integration
+  assessment above maps cleanly because both use the same git CLI
+  transport seam. hubnot-zig is actually the easier consumer: same
+  Zig version, and the core could be linked as a module (or run as
+  the daemon binary next to `hn-zig`).
+- Our helper currently handles fetch only; `git clone` and `fetch`
+  work, `push` is rejected (documented). Any Hubnot flow that pushes
+  to a `gittorrent://` remote fails loudly, silently — make the
+  helper print an explicit refusal (`helper.zig` "not implemented yet"
+  path exists).
+- The e2e privacy property (export-ok gating) must carry over: a
+  Hubnot device seeding collaboration facts opts in explicitly.
+- Scale: Hubnot's acceptance suites run at production-repo scale; our
+  pack cache is bounded (8 packs) — fine, but profile shard churn
+  under many-actor repos should be measured (bench harness exists).
+
+## Recommendation
+
+Proceed T0 → T1. T0 costs an afternoon (profile includes `refs/hn/*`;
+run the interop check against a real hubnot clone). T1 is the
+strategically interesting one: actor-keyed DHT discovery for
+collaboration facts. Defer T2 until the pull-based model shows its
+limits in practice.
