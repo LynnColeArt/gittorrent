@@ -16,6 +16,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // The core is consumable as a library, independent of the gt binary.
+    const lib_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const lib = b.addLibrary(.{
+        .name = "gittorrent",
+        .root_module = lib_mod,
+    });
+    b.installArtifact(lib);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the gt CLI");
