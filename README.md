@@ -19,8 +19,7 @@ works through git's remote-helper mechanism.
 | DHT core (BEP-5 KRPC)      | `bittorrent-dht` (cjb `dht-store` fork)    | done, two-node integration (M2)            |
 | mutable profile store      | `dht-store` + `elliptic` (ed25519)         | done, sharded + persisted seq (M4)         |
 | peer wire + `ut_gittorrent`| `bittorrent-protocol`, `bittorrent-swarm`  | done (`src/wire.zig`, M3)                  |
-| packfile transfer          | `webtorrent` piece engine                  | **v0.x direct pack stream done (M3);
-piece engine metainfo path planned (M6)** |
+| packfile transfer          | `webtorrent` piece engine                  | done — sha1-verified piece engine + metainfo (M6); direct stream kept as fallback |
 | daemon                     | `gittorrentd`                              | done (`src/daemon.zig`, M5)                |
 | git remote helper          | `git-remote-gittorrent`                    | done (`src/helper.zig`, M5)                |
 | git plumbing glue          | subprocess `git ls-remote`/`index-pack`    | done (`src/packdriver.zig`, M5)            |
@@ -32,7 +31,7 @@ Requires Zig 0.16.0.
 
 ```
 zig build          # builds gt + gittorrentd + git-remote-gittorrent
-zig build test     # runs unit tests (22, incl. two-node DHT/wire integrations)
+zig build test     # runs unit tests (24, incl. two-node DHT/wire integrations)
 zig build e2e      # real daemon + real `git clone gittorrent://...`
 zig build bench    # baseline benchmarks (docs/BENCHMARKS.md)
 ```
