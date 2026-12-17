@@ -58,6 +58,23 @@ pub const Addr = struct {
     }
 };
 
+/// Parses "a.b.c.d:port,..." lists (config/env bootstrap).
+pub fn parseAddrList(alloc: std.mem.Allocator, raw: []const u8) ![]Addr {
+    var addrs: std.ArrayList(Addr) = .empty;
+    errdefer addrs.deinit(alloc);
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part_raw| {
+        const part = std.mem.trim(u8, part_raw, " \t");
+        if (part.len == 0) continue;
+        const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse return error.BadBootstrap;
+        const port = std.fmt.parseInt(u16, part[colon + 1 ..], 10) catch return error.BadBootstrap;
+        const ip4 = net.Ip4Address.parse(part[0..colon], port) catch return error.BadBootstrap;
+        try addrs.append(alloc, .{ .ip = ip4.bytes, .port = ip4.port });
+    }
+    if (addrs.items.len == 0) return error.BadBootstrap;
+    return addrs.toOwnedSlice(alloc);
+}
+
 pub fn addrFromIp4(ip4: net.Ip4Address) Addr {
     return .{ .ip = ip4.bytes, .port = ip4.port };
 }
@@ -316,7 +333,7 @@ pub const Dht = struct {
             const r = try pingReply(arena, self.id);
             try appendResponse(arena, &out, tid, r);
         } else if (std.mem.eql(u8, method, "find_node")) {
-            const target = try nodeIdOf(args);
+            const target = try targetOf(args);
             const near = try arena.alloc(RemoteNode, self.cfg.response_k + 1);
             const n = self.closestInto(near, target);
             const nodes = try compactNodes(arena, withoutSelf(near[0..n], from));
@@ -757,7 +774,7 @@ pub const Dht = struct {
         tid: []const u8,
         out: *std.ArrayList(u8),
     ) QueryError!void {
-        const target = try nodeIdOf(args);
+        const target = try targetOf(args);
         const token = self.makeToken(from, 0);
         const near = try arena.alloc(RemoteNode, self.cfg.response_k);
         const n = self.closestInto(near, target);
@@ -767,7 +784,7 @@ pub const Dht = struct {
         try kvs.append(arena, .{ .key = @constCast("token"), .val = .{ .str = try arena.dupe(u8, &token) } });
         try kvs.append(arena, .{ .key = @constCast("nodes"), .val = .{ .str = try arena.dupe(u8, try compactNodes(arena, near[0..n])) } });
 
-        const known_seq = blk: {
+        const known_seq: ?u64 = blk: {
             const q = dictGet(args, "seq");
             if (q != null and q.? == .int and q.?.int >= 0) {
                 break :blk @as(u64, @intCast(q.?.int));
@@ -1018,6 +1035,11 @@ pub const Dht = struct {
         try kvs.append(arena, .{ .key = @constCast("sig"), .val = .{ .str = try arena.dupe(u8, sig) } });
         const args = try putArgs(arena, &kvs);
 
+        // Publishers are authoritative for their items: keep a local
+        // copy so `get` can serve it without a round trip even when
+        // no DHT peer is reachable.
+        self.storeMutableLocally(pubkey_bytes, seq, v, sig) catch {};
+
         var ok: usize = 0;
         for (addresses) |addr| {
             const resp = self.rpcCall(arena, addr, "put", args, self.cfg.rpc_timeout_ms) catch continue;
@@ -1038,8 +1060,11 @@ pub const Dht = struct {
         const arena = arena_state.allocator();
 
         var best: ?bep44.VerifiedItem = null;
-        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer seen.deinit(arena);
+        // `known` dedups candidates, `queried` remembers actual RPCs.
+        var known: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var queried: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer known.deinit(arena);
+        defer queried.deinit(arena);
 
         // Our own store satisfies the query without a round trip: items
         // were authenticated on `put`.
@@ -1062,7 +1087,7 @@ pub const Dht = struct {
             const n0 = self.closestInto(seed, target.*);
             for (seed[0..n0]) |node| {
                 if (node.addr.eql(self.self_addr)) continue;
-                try seen.put(arena, node.addr.key(), {});
+                try known.put(arena, node.addr.key(), {});
                 try candidates.append(arena, node.addr);
             }
         }
@@ -1074,8 +1099,8 @@ pub const Dht = struct {
             const batch_addrs = try arena.dupe(Addr, candidates.items[0..batch]);
             candidates.clearRetainingCapacity();
             for (batch_addrs) |addr| {
-                if (seen.contains(addr.key())) continue;
-                try seen.put(arena, addr.key(), {});
+                if (queried.contains(addr.key())) continue;
+                try queried.put(arena, addr.key(), {});
                 var tgt_kv: [2]bencode.KV = undefined;
                 tgt_kv[0] = .{ .key = @constCast("target"), .val = .{ .str = try arena.dupe(u8, &target.*) } };
                 tgt_kv[1] = .{ .key = @constCast("seq"), .val = .{ .int = 0 } };
@@ -1087,8 +1112,8 @@ pub const Dht = struct {
                     if (nodes_field == .str) {
                         const parsed = try parseCompactNodes(arena, nodes_field.str);
                         for (parsed) |p| {
-                            if (p.addr.eql(self.self_addr) or seen.contains(p.addr.key())) continue;
-                            try seen.put(arena, p.addr.key(), {});
+                            if (p.addr.eql(self.self_addr) or known.contains(p.addr.key())) continue;
+                            try known.put(arena, p.addr.key(), {});
                             try candidates.append(arena, p.addr);
                         }
                     }
@@ -1127,6 +1152,41 @@ pub const Dht = struct {
         return best;
     }
 
+    /// Stores a mutable item node-side only. Callers must have
+    /// authenticated the tuple (this checks the signature too, so
+    /// it is safe to call with untrusted data).
+    pub fn storeMutableLocally(
+        self: *Dht,
+        pubkey_bytes: *const [bep44.pubkey_len]u8,
+        seq: u64,
+        v: []const u8,
+        sig: *const [bep44.sig_len]u8,
+    ) bep44.AuthError!void {
+        var scratch: [bep44.value_max + 32]u8 = undefined;
+        try bep44.verifySeqValue(pubkey_bytes, seq, v, sig, &scratch);
+        var item_key: [20]u8 = undefined;
+        bep44.itemKeyForBytes(&item_key, pubkey_bytes);
+        self.mu.lockUncancelable(self.io);
+        if (self.mutable.get(item_key)) |stored| {
+            const stale = seq <= stored.seq;
+            self.mu.unlock(self.io);
+            if (stale) return error.SequenceNotAdvancing;
+        } else {
+            self.mu.unlock(self.io);
+        }
+        var key: [20]u8 = undefined;
+        bep44.itemKeyForBytes(&key, pubkey_bytes);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const gop = self.mutable.getOrPut(self.alloc, key) catch return error.OutOfMemory;
+        if (!gop.found_existing) gop.value_ptr.* = .{ .pubkey = pubkey_bytes.*, .seq = seq, .v = &.{}, .sig = undefined };
+        const stored = gop.value_ptr;
+        if (stored.v.len > 0) self.alloc.free(stored.v);
+        stored.v = try self.alloc.dupe(u8, v);
+        stored.seq = seq;
+        stored.sig = sig.*;
+    }
+
     pub fn verifyToken(self: *Dht, from: Addr, provided: []const u8) bool {
         if (provided.len != token_len) return false;
         const epoch = self.tokenEpochOf();
@@ -1162,6 +1222,12 @@ fn nodeIdOf(v: bencode.Value) MsgError!NodeId {
     const id = dictStr(v, "id") orelse return error.Malformed;
     if (id.len != node_id_len) return error.Malformed;
     return id[0..node_id_len].*;
+}
+
+fn targetOf(v: bencode.Value) MsgError!NodeId {
+    const t = dictStr(v, "target") orelse return error.Malformed;
+    if (t.len != node_id_len) return error.Malformed;
+    return t[0..node_id_len].*;
 }
 
 fn infoHashOf(v: bencode.Value) MsgError!NodeId {

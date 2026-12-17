@@ -300,6 +300,28 @@ pub const Conn = struct {
         return conn;
     }
 
+    /// Server-side open variant: verifies the peer's handshake
+    /// structurally (protocol name, BEP 10 bit) and records which
+    /// infohash they dialed, but the application decides (via the
+    /// pack source) whether it actually serves it.
+    pub fn acceptOpenInto(alloc: std.mem.Allocator, io: Io, cfg: Config, stream: net.Stream) ConnError!Conn {
+        var conn = Conn{ .alloc = alloc, .io = io, .cfg = cfg, .stream = stream, .self_peer_id = makePeerId(io) };
+        try conn.initSockIo();
+        errdefer conn.close();
+        try conn.exchangeOpenHandshake();
+        try conn.exchangeExtensions();
+        return conn;
+    }
+
+    fn exchangeOpenHandshake(self: *Conn) ConnError!void {
+        var remote: [handshake_len]u8 = undefined;
+        try self.readExact(&remote, self.cfg.handshake_timeout_ms);
+        _ = decodeHandshake(&remote) catch return error.HandshakeMalformed;
+        var hs_buf: [handshake_len]u8 = undefined;
+        encodeHandshake(.{ .infohash = remote[28..48].*, .peer_id = self.self_peer_id }, &hs_buf);
+        try self.writeAll(&hs_buf);
+    }
+
     const HandshakeRole = union(enum) {
         client: [id_len]u8, // infohash we are dialing for
         server: [id_len]u8, // infohash we are supposed to receive
@@ -759,7 +781,6 @@ test "two nodes: a real git packfile crosses the peer wire" {
             defer gpa.free(res.stderr);
             switch (res.term) {
                 .exited => |code| if (code != 0) {
-                    std.debug.print("git failed: {s}\n", .{res.stderr});
                     return error.GitFailed;
                 },
                 else => return error.GitFailed,

@@ -76,6 +76,7 @@ test {
     _ = @import("dht.zig");
     _ = @import("wire.zig");
     _ = @import("bep44.zig");
+    _ = @import("packdriver.zig");
     _ = @import("profile.zig");
     // The library root runs the same test corpus from the lib entry.
     _ = @import("lib.zig");

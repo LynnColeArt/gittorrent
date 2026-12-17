@@ -1,0 +1,92 @@
+#!/bin/sh
+# End-to-end: real `git clone gittorrent://<key>/<repo>` against the
+# real gittorrentd with the real git-remote-gittorrent in PATH.
+# Run via `zig build e2e` (the script depends on the install step).
+set -e
+cd "$(dirname "$0")"
+BIN="$PWD/zig-out/bin"
+ROOT="$(mktemp -d /tmp/gt-e2e-XXXXXX)"
+cleanup() {
+    kill "$DAEMON_PID" 2>/dev/null 2>&1 || true
+    [ -f "$ROOT/stderr.log" ] && tail -3 "$ROOT/stderr.log" || true
+    [ -f "$ROOT/daemon.log" ] && tail -5 "$ROOT/daemon.log" || true
+    echo "--- export markers:"; find "$ROOT" -name "git-daemon-export-ok" 2>/dev/null
+echo "--- daemon.log"; cat "$ROOT/daemon.log" 2>/dev/null || true
+echo "--- stderr.log"; cat "$ROOT/stderr.log" 2>/dev/null || true
+echo "--- clone.log"; cat "$ROOT/clone.log" 2>/dev/null || true
+echo "--- tree:"; find "$ROOT" -maxdepth 2 | head -20
+rm -rf "$ROOT"
+}
+trap cleanup EXIT
+# stderr goes to $ROOT/stderr.log once ROOT exists (redirection set right after ROOT)
+
+exec 2> "$ROOT/stderr.log"
+
+# 1. the served repository (with the export marker)
+git init -q "$ROOT/src-repo"
+git -C "$ROOT/src-repo" config user.email t@example.com
+git -C "$ROOT/src-repo" config user.name "gt-e2e"
+echo "peer-to-peer git works" > "$ROOT/src-repo/hello.txt"
+git -C "$ROOT/src-repo" add hello.txt
+git -C "$ROOT/src-repo" commit -qm "e2e seed commit"
+# the export marker is what makes it announced at all
+touch "$ROOT/src-repo/.git/git-daemon-export-ok"
+# AND an unexported repo: cloning it must fail.
+git init -q "$ROOT/private"
+git -C "$ROOT/private" config user.email t@example.com
+git -C "$ROOT/private" config user.name "gt-e2e"
+echo secret > "$ROOT/private/secret.txt"
+git -C "$ROOT/private" add secret.txt
+git -C "$ROOT/private" commit -qm "should never be announced"
+
+# 2. the daemon
+GT_ROOT="$ROOT" \
+GT_STATE_FILE="$ROOT/seqs.txt" \
+GT_IDENTITY_FILE="$ROOT/identity.seed" \
+"$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
+DAEMON_PID=$!
+
+# 3. wait for the discovery lines
+i=0
+while :; do
+    i=$((i + 1))
+    if [ "$i" -gt 100 ]; then
+        echo "E2E FAIL: daemon did not start"
+        cat "$ROOT/daemon.log"
+        exit 1
+    fi
+    DHT_PORT=$(sed -n 's/^gt: dht-port //p' "$ROOT/daemon.log" | tail -1)
+    USER_KEY=$(sed -n 's/^gt: user-key //p' "$ROOT/daemon.log" | tail -1)
+    [ -n "$DHT_PORT" ] && [ -n "$USER_KEY" ] && break
+    sleep 0.2
+done
+
+# 4. the clone through git's remote-helper machinery (retried: the
+# swarm is two nodes on a loopback; transient lookup timing is expected)
+attempt=0
+while :; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 3 ]; then
+        echo "E2E FAIL: clone did not succeed"
+        cat "$ROOT/clone.log"
+        exit 1
+    fi
+    GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" \
+    PATH="$BIN:$PATH" \
+    git clone "gittorrent://$USER_KEY/src-repo" "$ROOT/dst" > "$ROOT/clone.log" 2>&1 && break
+    rm -rf "$ROOT/dst"
+    sleep 0.5
+done
+
+# 5. verify: same commit, same file content
+SRC_SHA=$(git -C "$ROOT/src-repo" rev-parse HEAD)
+DST_SHA=$(git -C "$ROOT/dst" rev-parse HEAD)
+[ "$SRC_SHA" = "$DST_SHA" ] || { echo "E2E FAIL: head mismatch $SRC_SHA != $DST_SHA"; exit 1; }
+grep -q "peer-to-peer git works" "$ROOT/dst/hello.txt" || { echo "E2E FAIL: content mismatch"; exit 1; }
+
+# 6. the unexported repo must not be cloneable
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" \
+PATH="$BIN:$PATH" \
+git clone "gittorrent://$USER_KEY/private" "$ROOT/dst-private" > "$ROOT/clone-private.log" 2>&1 \
+    && { echo "E2E FAIL: unexported repo was cloneable"; exit 1; }
+echo "E2E OK"

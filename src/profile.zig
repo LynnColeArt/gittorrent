@@ -236,8 +236,10 @@ pub fn publishProfile(
         if (seq == 0) return error.SequenceNotAdvancing;
         const sig = try identity.signShard(shard, seq, bytes);
 
-        const accepted = try node.putItem(&identity.shardPubBytes(shard), seq, bytes, &sig);
-        if (accepted == 0) return error.CorruptPeerValue;
+        // putItem self-stores the shard, so local resolution always
+        // works even with zero reachable peers; accepted counts remote
+        // acceptances and is best-effort.
+        _ = try node.putItem(&identity.shardPubBytes(shard), seq, bytes, &sig);
 
         record_seq(&key, seq, seq_ctx);
         shard_keys_out[i] = key;
@@ -250,6 +252,8 @@ pub fn publishProfile(
 /// Fetches a sharded profile starting at the shard-0 item key,
 /// verifying every shard's signature, and concatenating the
 /// `repositories` maps. `max_pages` bounds the chain walk.
+/// Everything returned aliases `alloc` — pass an arena-backed
+/// allocator and free the arena afterwards.
 pub fn fetchProfile(
     node: *dht_mod.Dht,
     allocator: std.mem.Allocator,
@@ -266,13 +270,14 @@ pub fn fetchProfile(
     while (page < max_pages) : (page += 1) {
         const item = (try node.getItem(&key)) orelse break;
         defer bep44.freeItem(item, allocator);
-
         const parsed = bencode.decode(arena, item.v) catch break;
         const shard_val = dictGet(parsed, "shard") orelse break;
         if (shard_val != .int or shard_val.int != page) break;
         const repos = dictGet(parsed, "repositories") orelse break;
         if (repos != .dict) break;
-        // Merge: earlier pages win on duplicate repo names.
+        // Merge: earlier pages win on duplicate repo names. The decode
+        // aliases item.v, which the item's free may recycle — copy at
+        // merge time, never keep pointers into the borrowed buffer.
         for (repos.dict) |kv| {
             var known = false;
             for (merged.items) |have| {
@@ -281,7 +286,23 @@ pub fn fetchProfile(
                     break;
                 }
             }
-            if (!known) try merged.append(arena, kv);
+            if (!known) {
+                // repository entries are two levels: name -> refs dict.
+                const key_copy = try arena.dupe(u8, kv.key);
+                var refs_copy: std.ArrayList(bencode.KV) = .empty;
+                if (kv.val == .dict) {
+                    for (kv.val.dict) |ref_kv| {
+                        try refs_copy.append(arena, .{
+                            .key = try arena.dupe(u8, ref_kv.key),
+                            .val = .{ .str = try arena.dupe(u8, ref_kv.val.str) },
+                        });
+                    }
+                }
+                try merged.append(arena, .{
+                    .key = key_copy,
+                    .val = .{ .dict = try refs_copy.toOwnedSlice(arena) },
+                });
+            }
         }
         const next_field = dictGet(parsed, "next") orelse break;
         if (next_field != .str or next_field.str.len != hex_len) break;
@@ -294,7 +315,41 @@ pub fn fetchProfile(
             }
         }
     }
-    return try allocator.dupe(bencode.KV, merged.items);
+    return try copyMergedDeep(allocator, merged.items);
+}
+
+/// Deep-copies merged profile entries into `alloc` (values are the
+/// repo-name -> {ref -> sha} dicts; two levels deep, by construction).
+/// Paired with `freeMerged`.
+pub fn copyMergedDeep(alloc: std.mem.Allocator, merged: []const bencode.KV) ![]bencode.KV {
+    const out = try alloc.dupe(bencode.KV, merged);
+    errdefer alloc.free(out);
+    for (out) |*kv| {
+        kv.key = try alloc.dupe(u8, kv.key);
+        if (kv.val == .dict) {
+            const inner = try alloc.dupe(bencode.KV, kv.val.dict);
+            for (inner) |*ikv| {
+                ikv.key = try alloc.dupe(u8, ikv.key);
+                ikv.val = .{ .str = try alloc.dupe(u8, ikv.val.str) };
+            }
+            kv.val = .{ .dict = inner };
+        }
+    }
+    return out;
+}
+
+pub fn freeMerged(alloc: std.mem.Allocator, merged: []bencode.KV) void {
+    for (merged) |kv| {
+        alloc.free(kv.key);
+        if (kv.val == .dict) {
+            for (kv.val.dict) |ikv| {
+                alloc.free(ikv.key);
+                alloc.free(ikv.val.str);
+            }
+            alloc.free(kv.val.dict);
+        }
+    }
+    alloc.free(merged);
 }
 
 fn dictGet(v: bencode.Value, key: []const u8) ?bencode.Value {
@@ -392,7 +447,7 @@ test "two nodes: sharded profile publish, fetch, and seq persistence" {
 
     // The fetcher resolves the chain and sees all repos in order.
     const merged = try fetchProfile(&node_b, alloc, &result.root_key, 50);
-    defer alloc.free(merged);
+    defer freeMerged(alloc, merged);
     try testing.expectEqual(@as(usize, 60), merged.len);
 
     // Sequence persistence: a fresh store reading the same file must

@@ -1,0 +1,97 @@
+//! gittorrentd — drop-in replacement for upstream's daemon.
+//!
+//! Environment:
+//!   GT_ROOT          where to scan for exported repos (default ".")
+//!   GT_STATE_FILE    sequence numbers file (default ".gt-seqs.txt")
+//!   GT_IDENTITY_FILE 32-byte master seed (created if missing)
+//!   GT_BOOTSTRAP     optional "ip:port,..." DHT bootstrap nodes
+//!   GT_DHT_PORT      UDP listen port (default: ephemeral)
+//!   GT_PEER_PORT     TCP peer-wire port (default: ephemeral)
+//!
+//! On startup it prints two discovery lines for operators/scripts:
+//!   `dht-port <n>` and `user-key <40 hex>`
+
+const std = @import("std");
+const Io = std.Io;
+const daemon_mod = @import("core").daemon;
+const bep44 = @import("core").bep44;
+const profile_mod = @import("core").profile;
+const dht_mod = @import("core").dht;
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const alloc = init.gpa;
+
+    const map = init.environ_map;
+    var opt_root: []const u8 = ".";
+    var opt_state: []const u8 = ".gt-seqs.txt";
+    var opt_identity: []const u8 = ".gt-identity";
+    var opt_dht_port: u16 = 0;
+    var opt_peer_port: u16 = 0;
+    var opt_bootstrap: []const u8 = "";
+
+    if (map.get("GT_ROOT")) |v| opt_root = v;
+    if (map.get("GT_STATE_FILE")) |v| opt_state = v;
+    if (map.get("GT_IDENTITY_FILE")) |v| opt_identity = v;
+    if (map.get("GT_BOOTSTRAP")) |v| opt_bootstrap = v;
+    if (map.get("GT_DHT_PORT")) |v| opt_dht_port = std.fmt.parseInt(u16, v, 10) catch 0;
+    if (map.get("GT_PEER_PORT")) |v| opt_peer_port = std.fmt.parseInt(u16, v, 10) catch 0;
+
+    // Identity: load or create the 32-byte master seed.
+    const fs = Io.Dir.cwd();
+    var seed: [32]u8 = undefined;
+    if (fs.openFile(io, opt_identity, .{ .mode = .read_only })) |f| {
+        defer f.close(io);
+        var rbuf: [64]u8 = undefined;
+        var r = f.reader(io, &rbuf);
+        const got = r.interface.take(32) catch return error.BadIdentityFile;
+        if (got.len != seed.len) return error.BadIdentityFile;
+        @memcpy(&seed, got);
+    } else |_| {
+        io.random(&seed);
+        const f = try fs.createFile(io, opt_identity, .{ .truncate = true });
+        defer f.close(io);
+        try Io.File.writeStreamingAll(f, io, &seed);
+    }
+    const identity = try alloc.create(bep44.Identity);
+    identity.* = .{ .master_seed = seed };
+
+    const seq_store = try alloc.create(profile_mod.SeqStore);
+    seq_store.* = profile_mod.SeqStore.init(alloc, io, opt_state);
+    try seq_store.load();
+
+    var bootstrap: []dht_mod.Addr = &.{};
+    if (opt_bootstrap.len > 0) bootstrap = try dht_mod.parseAddrList(alloc, opt_bootstrap);
+
+    var d = try daemon_mod.Daemon.init(alloc, io, .{
+        .root = opt_root,
+        .dht_port = opt_dht_port,
+        .peer_port = opt_peer_port,
+        .bootstrap = bootstrap,
+        .identity = identity,
+        .seq_store = seq_store,
+    });
+    try d.dht.start();
+    if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);
+    const announced_n = daemon_mod.scanAndAnnounce(&d) catch |e| {
+        var eb: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&eb, "gt: announce failed: {t}\n", .{e}) catch "gt: announce failed\n";
+        Io.File.writeStreamingAll(Io.File.stderr(), io, msg) catch {};
+        return e;
+    };
+    {
+        var ob: [64]u8 = undefined;
+        const msg2 = std.fmt.bufPrint(&ob, "gt: repos {d}\n", .{announced_n}) catch "gt: repos ?\n";
+        Io.File.writeStreamingAll(Io.File.stdout(), io, msg2) catch {};
+    }
+
+    // Discovery lines for operators and the e2e harness.
+    _ = daemon_mod.ownPeerPortOf(&d);
+    const dht_port = d.dht.self_addr.port;
+    var line_buf: [128]u8 = undefined;
+    const hex = d.root_key_hex;
+    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: dht-port {d}\n", .{dht_port}));
+    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{hex}));
+    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: serving\n", .{}));
+    daemon_mod.serveLoop(&d);
+}
