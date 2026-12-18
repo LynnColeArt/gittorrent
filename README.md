@@ -213,6 +213,10 @@ GT_BOOTSTRAP="127.0.0.1:<dht-port>" git clone "gittorrent://$GT_ACTOR_ROOT" <rep
 # cloners via the ordinary user key:
 GT_ROOT="$HOME/repos" gittorrentd
 GT_BOOTSTRAP="127.0.0.1:<dht-port>" git clone gittorrent://<user-key> <repo>
+# publications (T2, the write path): allowlisted actors may push
+# ref updates to exported repos; the daemon verifies, fast-forwards,
+# and adopts atomically (docs/PUSH-PATH.md; `git push` integration open)
+GT_PUSH_KEYS="<actor-pubkey-64hex>" GT_ROOT="$HOME/repos" gittorrentd
 ```
 
 Privacy is opt-in by construction: a repository without the export marker is
@@ -221,7 +225,9 @@ never announced, and a clone of it fails — enforced by the e2e suite.
 ## Status & limits
 
 Experimental protocol, not a stable or hardened multi-tenant system.
-Currently fetch-only (push is the first real roadmap item — see Hubnot notes).
+Fetch is complete; the write path exists as peer publications a seeder
+adopts under a key allowlist (docs/PUSH-PATH.md) with the
+`git push gittorrent://` helper integration as the remaining piece.
 Visibility research for listed / unlisted / private repositories — capability
 keys, sealed payloads, recipient keyrings — is designed in
 [docs/TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md).
@@ -234,6 +240,7 @@ keys, sealed payloads, recipient keyrings — is designed in
 [TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md) — the universe of projects ·
 [MAGNETS.md](docs/MAGNETS.md) — magnet distribution (latest + release) ·
 [PROJECT-IDENTITY.md](docs/PROJECT-IDENTITY.md) — signed project descriptors ·
+[PUSH-PATH.md](docs/PUSH-PATH.md) — publications, the write path ·
 [BENCHMARKS.md](docs/BENCHMARKS.md) — baselines · [BENCHMARKS-UPSTREAM.md](docs/BENCHMARKS-UPSTREAM.md) — vs the original · [e2e.sh](e2e.sh) — the acceptance harness.
 
 ## License

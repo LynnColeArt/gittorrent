@@ -233,6 +233,24 @@ mapped to a disposition. Items land in the milestone that fits them.
   `docs/HUBNOT-INTEGRATION.md` records the design; T2 (write side)
   stays deferred.
 
+- **Hubnot T2 — publications, the write path (design + seeder side
+  landed 2026-12-18; docs/PUSH-PATH.md)**: a publication is a signed
+  `{v, seq, key, sig}` descriptor ("apply these ref updates to
+  <repo>") plus a pack streaming chunked with a sha1/size terminator
+  in the reverse direction. The seeder adopts only under its local
+  policy — `GT_PUSH_KEYS` allowlist (default: refuse everything,
+  fetch-only stays the shipped posture), export-ok gate, object
+  gate (`rev-parse <sha>^{commit}`), fast-forward-only CAS via one
+  `git update-ref --stdin` transaction, then announce + profile
+  republish. Refusals (bad signature, non-allowlisted key, unknown
+  repo, malformed refname, non-fast-forward, bad stream) leave the
+  repo untouched; the index-pack clean-stream guarantee carries over.
+  Landed: descriptor codec, wire messages (`push`/`pushAck`/`pushed`,
+  chunked `pack` reversal), `publish.Seeder` + daemon attachment,
+  45-test suite including the adoption dialogue over a real wire with
+  real git repos. Open: slice 2 — `git push gittorrent://` through
+  git-remote-gittorrent + e2e section 11.
+
 ## Testing doctrine
 
 1. **Bencode** is directly exposed to arbitrary network traffic, so it

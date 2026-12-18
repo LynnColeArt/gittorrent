@@ -106,6 +106,38 @@ pub fn packToFile(
     try checkTerm(term);
 }
 
+/// Packs every object reachable from ALL the want shas into `out`:
+/// one want line per sha over `git pack-objects --stdout --revs` —
+/// the shape a set of publication updates needs (code refs and
+/// `refs/hn/*` chains in one pack). Same thin-pack semantics as
+/// `packToFile`.
+pub fn packToFileMulti(
+    io: Io,
+    repo_dir: []const u8,
+    wants: []const [40]u8,
+    out: Io.File,
+) DriverError!void {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "git", "-C", repo_dir, "pack-objects", "--stdout", "--revs", "--quiet" },
+        .stdin = .pipe,
+        .stdout = .{ .file = out },
+        .stderr = .inherit,
+    });
+    {
+        var wbuf: [256]u8 = undefined;
+        var w = child.stdin.?.writer(io, &wbuf);
+        for (wants) |*want| {
+            w.interface.writeAll(want) catch return error.Io;
+            w.interface.writeAll("\n") catch return error.Io;
+        }
+        w.interface.flush() catch return error.Io;
+        child.stdin.?.close(io);
+        child.stdin = null;
+    }
+    const term = try child.wait(io);
+    try checkTerm(term);
+}
+
 /// Runs `git index-pack <pack>` (creates the .idx next to the pack).
 pub fn indexPack(alloc: std.mem.Allocator, io: Io, pack_path: []const u8) DriverError!void {
     const res = try std.process.run(alloc, io, .{ .argv = &.{ "git", "index-pack", pack_path } });
@@ -138,11 +170,13 @@ pub const IndexPackStdin = struct {
 
     /// Error path for the caller: cut the stream so git fails cleanly
     /// (and reaps), never leaving a wedged child or unverified objects.
+    /// Idempotent: after a waited-out child this does nothing.
     pub fn abandon(self: *IndexPackStdin, io: Io) void {
         if (self.child.stdin) |stdin| {
             stdin.close(io);
             self.child.stdin = null;
         }
+        if (self.child.id == null) return; // already reaped by finish()
         if (self.child.wait(io)) |_| {} else |_| {}
     }
 };

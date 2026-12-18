@@ -28,6 +28,7 @@ const hex = @import("hex.zig");
 const bencode = @import("bencode.zig");
 const bep44 = @import("bep44.zig");
 const profile_mod = @import("profile.zig");
+const publish_mod = @import("publish.zig");
 const packdriver = @import("packdriver.zig");
 const metainfo_mod = @import("metainfo.zig");
 
@@ -49,6 +50,9 @@ pub const Options = struct {
     /// docs/HUBNOT-INTEGRATION.md). Costs one extra shard-chain
     /// publication per scan. Null keeps the artifact/user key only.
     actor: ?*const bep44.ActorProfile = null,
+    /// Pusher allowlist (ed25519 pubkeys, T2): empty refuses every
+    /// publication; attachPushPolicy builds the seeder from it.
+    push_keys: []const [32]u8 = &.{},
 };
 
 pub const Repo = struct {
@@ -88,6 +92,8 @@ pub const Daemon = struct {
     /// Actor-keyed profile root (only meaningful with `actor` set).
     actor_key_hex: [40]u8 = undefined,
     actor_published: bool = false,
+    /// The T2 write path (docs/PUSH-PATH.md); null = fetch-only.
+    push_seeder: ?*publish_mod.Seeder = null,
     running: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
     started: bool = false,
@@ -117,6 +123,7 @@ pub const Daemon = struct {
         var it = self.announced.iterator();
         while (it.next()) |e| self.alloc.free(e.value_ptr.*);
         self.announced.deinit(self.alloc);
+        if (self.push_seeder) |s| self.alloc.destroy(s);
         for (self.cache.items) |entry| {
             // The cache is regenerable: unlink what we created so a
             // stopped daemon leaves no stale pack files behind.
@@ -347,6 +354,58 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
         }
     }
     return announced_n;
+}
+
+/// Builds the push seeder for a non-empty allowlist; a no-op without
+/// one (the shipped default posture is fetch-only). Called once after
+/// Daemon.init, before serving starts.
+pub fn attachPushPolicy(d: *Daemon, keys: []const [32]u8) !void {
+    if (keys.len == 0) return;
+    const seeder = try d.alloc.create(publish_mod.Seeder);
+    seeder.* = .{
+        .alloc = d.alloc,
+        .io = d.io,
+        .policy = .{ .keys = keys },
+        .resolver = .{ .ctx = d, .dirFor = dirForExported },
+        .on_adopted = pushAdopted,
+    };
+    d.push_seeder = seeder;
+}
+
+/// Repo-name resolver for the push path: GT_ROOT, export markers only.
+/// The same gate announcements honor — an unmarked repo accepts no
+/// push, period.
+fn dirForExported(ctx: *anyopaque, repo: []const u8, buf: []u8) ?[]const u8 {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    var dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (dirs.items) |x| d.alloc.free(x);
+        dirs.deinit(d.alloc);
+    }
+    exportedRepoDirs(d, &dirs) catch return null;
+    for (dirs.items) |dir| {
+        if (!std.mem.eql(u8, basename(dir), repo)) continue;
+        if (buf.len < dir.len) return null;
+        @memcpy(buf[0..dir.len], dir);
+        return buf[0..dir.len];
+    }
+    return null;
+}
+
+/// Adopted hook: announce every new sha the publication just landed
+/// and rescan/reannounce, so fetchers and profile readers see the
+/// accepted state immediately. Runs on the serve thread that finished
+/// the push; announcements and the scan unlocked exactly like
+/// reannounceLoop's.
+fn pushAdopted(seeder: *publish_mod.Seeder, updates: []const publish_mod.Update) void {
+    const d: *Daemon = @ptrCast(@alignCast(seeder.resolver.ctx));
+    const own_peer = ownPeerPortOf(d);
+    for (updates) |*u| {
+        var sha20: [20]u8 = undefined;
+        hex.decodeBytes20(&sha20, &u.sha_hex) catch continue;
+        _ = d.dht.announcePeer(sha20, own_peer) catch 0;
+    }
+    _ = scanAndAnnounce(d) catch 0;
 }
 
 fn seqNext(key: *const [20]u8, ctx: ?*anyopaque) u64 {
@@ -681,11 +740,27 @@ pub fn serveLoop(d: *Daemon) void {
 /// The daemon is a torrent-only seeder: `ask` is answered with
 /// `sendTorrent` (the disk cache holds no pack buffer to stream
 /// directly), which is wire-compatible with every peer we interop
-/// with. A plain-BEP-10 client that never asks receives nothing.
+/// with. A plain-BEP-10 client that never asks receives nothing. When
+/// a push policy is attached, the same connection carries the
+/// publication dialogue (docs/PUSH-PATH.md) through the seeder.
+fn daemonPushAdapter(
+    ctx: *anyopaque,
+    descriptor: []const u8,
+    session: *wire.PushSession,
+) wire.PushDecision {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    const seeder = d.push_seeder orelse {
+        session.reason = publish_mod.reasons.disabled;
+        return .refuse;
+    };
+    return seeder.gate1(descriptor, session);
+}
+
 fn serveConnIgnoring(conn: *wire.Conn, d: *Daemon) void {
     _ = wire.serveConn(conn, .{
         .ctx = d,
         .torrentFor = torrentForSha,
+        .onPush = daemonPushAdapter,
     }) catch {};
 }
 

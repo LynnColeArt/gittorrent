@@ -201,6 +201,45 @@ pub fn packEndPayload(arena: std.mem.Allocator, pack_end: PackEnd) bencode.Encod
     return gittorrentEnvelope(arena, "packEnd", inner);
 }
 
+/// The push path (docs/PUSH-PATH.md): a publication travels the same
+/// rendezvous connection fetch `ask`s do, with the pack streaming in
+/// the REVERSE direction — pusher to seeder — through the identical
+/// `pack`/`packEnd` chunk shapes, verified by the same incremental
+/// sha1 + size terminator before anything commits. One push per
+/// connection; the verdict closes it, exactly like the discovery
+/// channel's post-`sendTorrent` hangup.
+///
+/// Message order: {push: {v, seq, key, sig}} -> {pushAck: {ok, max,
+/// why?}} -> {pack}* {packEnd} -> {pushed: {ok, why?}}.
+pub fn pushEnvelope(arena: std.mem.Allocator, descriptor: []const u8) bencode.EncodeError!bencode.Value {
+    return gittorrentEnvelope(arena, "push", .{ .str = try arena.dupe(u8, descriptor) });
+}
+
+pub fn pushAckEnvelope(
+    arena: std.mem.Allocator,
+    ok: bool,
+    why: []const u8,
+    max_bytes: usize,
+) bencode.EncodeError!bencode.Value {
+    var inner_kvs: std.ArrayList(bencode.KV) = .empty;
+    try inner_kvs.append(arena, .{ .key = @constCast("ok"), .val = .{ .int = if (ok) 1 else 0 } });
+    if (ok) {
+        try inner_kvs.append(arena, .{ .key = @constCast("max"), .val = .{ .int = @intCast(max_bytes) } });
+    } else if (why.len > 0) {
+        try inner_kvs.append(arena, .{ .key = @constCast("why"), .val = .{ .str = try arena.dupe(u8, why) } });
+    }
+    return gittorrentEnvelope(arena, "pushAck", .{ .dict = try inner_kvs.toOwnedSlice(arena) });
+}
+
+pub fn pushedEnvelope(arena: std.mem.Allocator, ok: bool, why: []const u8) bencode.EncodeError!bencode.Value {
+    var inner_kvs: std.ArrayList(bencode.KV) = .empty;
+    try inner_kvs.append(arena, .{ .key = @constCast("ok"), .val = .{ .int = if (ok) 1 else 0 } });
+    if (!ok and why.len > 0) {
+        try inner_kvs.append(arena, .{ .key = @constCast("why"), .val = .{ .str = try arena.dupe(u8, why) } });
+    }
+    return gittorrentEnvelope(arena, "pushed", .{ .dict = try inner_kvs.toOwnedSlice(arena) });
+}
+
 // ---------------------------------------------------------------------------
 // Connection
 // ---------------------------------------------------------------------------
@@ -623,6 +662,43 @@ pub const PackSource = struct {
     /// v0.x direct pack stream remains the fallback for peers that
     /// predate it or when the seeder has no metainfo.
     torrentFor: ?*const fn (ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?TorrentHandle = null,
+    /// Push policy (docs/PUSH-PATH.md). Null — the default — means
+    /// this seeder has no write side at all: a `push` message is
+    /// dropped like any unknown key. When non-null, the callback is
+    /// gate 1: it verifies the descriptor under its own policy and
+    /// either refuses (with `session.reason` set) or fills the session
+    /// so the transport can consume the reverse pack stream and report
+    /// the verdict the seeder's gates produce.
+    onPush: ?*const fn (
+        ctx: *anyopaque,
+        descriptor: []const u8,
+        session: *PushSession,
+    ) PushDecision = null,
+};
+
+/// Verdict of gate 1.
+pub const PushDecision = enum { proceed, refuse };
+
+/// The per-publication seeder state the transport drives. Filled by
+/// the policy's gate-1 callback; `finish` runs after the pack
+/// terminator has been verified (or was not), and its return value —
+/// empty means adopted — becomes the `pushed` verdict's reason.
+/// All strings must be static or owned by the session (the
+/// per-connection arena outlives this dialogue).
+pub const PushSession = struct {
+    ctx: *anyopaque,
+    /// Byte budget for the reverse pack stream.
+    max_bytes: usize,
+    /// Refusal / failure reason for the verdict envelopes.
+    reason: []const u8 = "refused",
+    /// Receives the verified in-order pack stream (index-pack --stdin).
+    sink: PackSink,
+    /// Post-stream verdict: flushes + reaps the indexer, runs the
+    /// object/ref gates, adopts or not. Empty return = adopted.
+    finish: *const fn (ctx: *anyopaque, terminator_ok: bool, size: usize) []const u8,
+    /// Frees the session's state AFTER the final envelope is sent and
+    /// its reason string copied into the connection arena.
+    deinit: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Handles one connection to completion: expects an `ask`, streams the
@@ -667,6 +743,62 @@ pub fn serveConn(self: *Conn, source: PackSource) ConnError!void {
             // seeder never reaches it.
             const pack = (if (source.packFor) |pf| pf(source.ctx, sha_hex[0..hex_len]) else null) orelse return; // unknown sha: drop (upstream ignores too)
             try streamPack(self, pack);
+        }
+        if (dictGet(envelope, "push")) |push_val| {
+            // One push per connection (docs/PUSH-PATH.md). The
+            // transport owns framing and streams only; every gate is
+            // the policy's business, reached through the hook.
+            const hook = source.onPush orelse return;
+            if (push_val != .str) return;
+            var session: PushSession = undefined;
+            switch (hook(source.ctx, push_val.str, &session)) {
+                .refuse => {
+                    try self.sendGittorrent(arena, try pushAckEnvelope(arena, false, session.reason, 0));
+                    return;
+                },
+                .proceed => try self.sendGittorrent(arena, try pushAckEnvelope(arena, true, "", session.max_bytes)),
+            }
+            // Reverse pack stream: bounded chunks until the terminator;
+            // incremental sha1 mirrors requestPackInto's verification.
+            var hasher = std.crypto.hash.Sha1.init(.{});
+            var sunk: usize = 0;
+            var terminator_ok = false;
+            stream: while (true) {
+                const pframe = self.readFrame(arena, self.cfg.msg_timeout_ms) catch break;
+                const pf = pframe orelse continue;
+                if (pf.msg_id != ext_msg_id) continue;
+                if (pf.payload.len == 0) continue;
+                if (pf.payload[0] != self.our_gittorrent_id) continue;
+                const pd = bencode.decode(arena, pf.payload[1..]) catch break;
+                const pe = dictGet(pd, "gittorrent") orelse break;
+                if (dictGet(pe, "pack")) |chunk| {
+                    if (chunk != .str or chunk.str.len == 0) break;
+                    if (sunk + chunk.str.len > session.max_bytes) break;
+                    session.sink.bytes(session.sink.ctx, chunk.str) catch break;
+                    hasher.update(chunk.str);
+                    sunk += chunk.str.len;
+                    _ = arena_state.reset(.retain_capacity);
+                    continue :stream;
+                }
+                if (dictGet(pe, "packEnd")) |end| {
+                    if (end != .dict) break;
+                    const sha1_hex = dictStr(end, "sha1") orelse break;
+                    if (sha1_hex.len != hex_len) break;
+                    const size_val = dictGet(end, "size") orelse break;
+                    if (size_val != .int or size_val.int < 0) break;
+                    var digest: [id_len]u8 = undefined;
+                    hasher.final(&digest);
+                    var got_hex: [hex_len]u8 = undefined;
+                    hexEncode(&got_hex, &digest);
+                    terminator_ok = sunk == @as(usize, @intCast(size_val.int)) and
+                        std.mem.eql(u8, &got_hex, sha1_hex[0..hex_len]);
+                    break :stream;
+                }
+            }
+            const verdict = session.finish(session.ctx, terminator_ok, sunk);
+            try self.sendGittorrent(arena, try pushedEnvelope(arena, verdict.len == 0, verdict));
+            if (session.deinit) |fin| fin(session.ctx);
+            return;
         }
         // Other `gittorrent` keys are ignored the way upstream does.
         // Per-arena churn is bounded: each datagram decodes and frees in

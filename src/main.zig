@@ -445,6 +445,7 @@ test {
     _ = @import("hex.zig");
     _ = @import("magnet.zig");
     _ = @import("project.zig");
+    _ = @import("publish.zig");
     // The library root runs the same test corpus from the lib entry.
     _ = @import("lib.zig");
 }

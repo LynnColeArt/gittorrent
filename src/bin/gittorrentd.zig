@@ -16,10 +16,15 @@
 //!                      here). When set, the profile is also published
 //!                      actor-keyed: its root sits at sha1(actor public
 //!                      key), discoverable from the actor's pubkey alone
+//!   GT_PUSH_KEYS     comma-separated 64-hex ed25519 public keys that
+//!                      may push publications to this daemon's exported
+//!                      repos (T2, docs/PUSH-PATH.md). Unset or empty =
+//!                      fetch-only (the default; every push refused)
 //!
 //! On startup it prints discovery lines for operators/scripts:
 //!   `dht-port <n>`, `user-key <40 hex>`, `actor-key <40 hex>` (when
-//!   GT_ACTOR_KEY_FILE is set), and `peer-port <n>`
+//!   GT_ACTOR_KEY_FILE is set), `push-keys <n>` (when GT_PUSH_KEYS is
+//!   set), and `peer-port <n>`
 
 const std = @import("std");
 const Io = std.Io;
@@ -28,8 +33,26 @@ const bep44 = @import("core").bep44;
 const profile_mod = @import("core").profile;
 const dht_mod = @import("core").dht;
 
-pub fn main(init: std.process.Init) !void {
-    const io = init.io;
+/// Parses "64-hex,64-hex,..." into 32-byte public keys. Whitespace is
+/// tolerated around entries; anything malformed is a startup error.
+pub fn parsePushKeys(alloc: std.mem.Allocator, raw: []const u8) ![]const [32]u8 {
+    var keys: std.ArrayList([32]u8) = .empty;
+    errdefer keys.deinit(alloc);
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part_raw| {
+        const part = std.mem.trim(u8, part_raw, " \t\r\n");
+        if (part.len == 0) continue;
+        if (part.len != 64) return error.BadPushKeys;
+        var key: [32]u8 = undefined;
+        const core = @import("core");
+        core.hex.decodeBytes(&key, part) catch return error.BadPushKeys;
+        try keys.append(alloc, key);
+    }
+    if (keys.items.len == 0) return error.BadPushKeys;
+    return keys.toOwnedSlice(alloc);
+}
+
+pub fn main(init: std.process.Init) !void {    const io = init.io;
     const alloc = init.gpa;
 
     const map = init.environ_map;
@@ -97,6 +120,13 @@ pub fn main(init: std.process.Init) !void {
         actor = actor_profile;
     }
 
+    // Push policy: parse the allowlist up front so a malformed key
+    // fails startup loudly, not at push time.
+    var push_keys: []const [32]u8 = &.{};
+    if (map.get("GT_PUSH_KEYS")) |raw| {
+        if (raw.len > 0) push_keys = try parsePushKeys(alloc, raw);
+    }
+
     const seq_store = try alloc.create(profile_mod.SeqStore);
     seq_store.* = profile_mod.SeqStore.init(alloc, io, opt_state);
     try seq_store.load();
@@ -113,7 +143,9 @@ pub fn main(init: std.process.Init) !void {
         .seq_store = seq_store,
         .pack_cache_dir = opt_pack_cache,
         .actor = actor,
+        .push_keys = push_keys,
     });
+    try daemon_mod.attachPushPolicy(&d, push_keys);
     try d.dht.start();
     if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);
     const announced_n = daemon_mod.scanAndAnnounce(&d) catch |e| {
@@ -137,6 +169,9 @@ pub fn main(init: std.process.Init) !void {
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{hex}));
     if (d.actor_published) {
         try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: actor-key {s}\n", .{d.actor_key_hex}));
+    }
+    if (push_keys.len > 0) {
+        try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: push-keys {d}\n", .{push_keys.len}));
     }
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: peer-port {d}\n", .{daemon_mod.ownPeerPortOf(&d)}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: serving\n", .{}));

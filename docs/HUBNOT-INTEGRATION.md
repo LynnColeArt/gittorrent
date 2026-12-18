@@ -119,6 +119,10 @@ implemented a write side; Hubnot's `sync` is bidirectional. Options:
    "publish" would exchange snapshot packs peer-to-peer and let the
    receiving side verify + adopt). Option (b) is the large one and
    should be its own design document after T1 evidence exists.
+   *Status: option (b) designed and its seeder side landed 2026-12-18
+   (docs/PUSH-PATH.md) — publications, exactly the snapshot exchange
+   the design sketches, adoptable by peers under a seeder-local
+   allowlist. The remote-helper `git push` integration remains open.*
 
 ## Risks and caveats
 
