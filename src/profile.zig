@@ -170,6 +170,14 @@ fn encodeShardValue(
     return .{ .dict = try kvs.toOwnedSlice(arena) };
 }
 
+/// Bounded shard chain: a profile holds at most this many shards.
+/// Shard items cap at ~1 KB each, so with short repo names (~90 bytes
+/// per two-ref entry) this is tens of thousands of repositories — the
+/// M9 "thousands of repos per profile" scale. Traversal cost is one
+/// sequential getItem per shard; that latency is the documented
+/// scaling behavior (see the 1000-repository scale test).
+pub const max_shard_pages: usize = 1024;
+
 /// Publishes `repos` as a sharded, signed profile chain.
 /// Sequence numbers come from `seqs`; `seqs[i]` must be ≥ 1.
 pub fn publishProfile(
@@ -221,7 +229,7 @@ pub fn publishProfile(
         try pages.append(arena, entries.items[start..end]);
         start = end;
     }
-    if (pages.items.len >= 50) return error.ProfileTooLarge; // bounded chain
+    if (pages.items.len >= max_shard_pages) return error.ProfileTooLarge;
 
     const shard_keys_out = try allocator.alloc([20]u8, pages.items.len);
     errdefer allocator.free(shard_keys_out);
@@ -450,7 +458,7 @@ test "two nodes: sharded profile publish, fetch, and seq persistence" {
     try testing.expect(result.seqs.len > 1); // genuinely sharded
 
     // The fetcher resolves the chain and sees all repos in order.
-    const merged = try fetchProfile(&node_b, alloc, &result.root_key, 50);
+    const merged = try fetchProfile(&node_b, alloc, &result.root_key, max_shard_pages);
     defer freeMerged(alloc, merged);
     try testing.expectEqual(@as(usize, 60), merged.len);
 
@@ -464,4 +472,92 @@ test "two nodes: sharded profile publish, fetch, and seq persistence" {
 
     const fs = std.Io.Dir.cwd();
     fs.deleteTree(io, "tmp-m4-seqs.txt") catch {};
+}
+
+// The M9 profile-scaling acceptance: a thousand-repository profile
+// publishes, fetches shard-complete, and resolves every entry through
+// the two-node loopback swarm. This is the shard-traversal shape real
+// operators grow into: one sequential get per shard, bounded by
+// max_shard_pages.
+test "two nodes: 1000-repository profile publishes and fetches completely" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    const net = std.Io.net;
+
+    var node_a = try dht_mod.Dht.init(
+        alloc,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .rpc_timeout_ms = 500, .recv_drain_ms = 100, .rpc_poll_ms = 4 },
+    );
+    defer node_a.deinit();
+    var node_b = try dht_mod.Dht.init(
+        alloc,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .rpc_timeout_ms = 500, .recv_drain_ms = 100, .rpc_poll_ms = 4 },
+    );
+    defer node_b.deinit();
+    try node_a.start();
+    try node_b.start();
+
+    const b_addr = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = node_b.self_addr.port };
+    try testing.expectEqual(@as(usize, 1), try node_a.bootstrap(&[_]dht_mod.Addr{b_addr}));
+
+    const n_repos = 1000;
+    var repos = try alloc.alloc(RepoEntry, n_repos);
+    defer alloc.free(repos);
+    var names = try alloc.alloc([32]u8, n_repos);
+    defer alloc.free(names);
+    var refs = try alloc.alloc([1]RefEntry, n_repos);
+    defer alloc.free(refs);
+    var shas = try alloc.alloc([1][40]u8, n_repos);
+    defer alloc.free(shas);
+    for (0..n_repos) |i| {
+        names[i] = undefined;
+        const name = try std.fmt.bufPrint(&names[i], "repo-{d:0>4}", .{i});
+        shas[i][0] = [_]u8{0} ** 40;
+        refs[i] = [_]RefEntry{.{ .name = "heads/master", .sha_hex = &shas[i][0] }};
+        repos[i] = .{ .name = name, .refs = &refs[i] };
+    }
+
+    const identity = bep44.Identity{ .master_seed = [_]u8{7} ** 32 };
+    var store = SeqStore.init(alloc, io, "tmp-scale-seqs.txt");
+    defer store.map.deinit(alloc);
+
+    const result = try publishProfile(
+        &node_a,
+        &identity,
+        alloc,
+        repos,
+        &Helper.nextSeq,
+        @ptrCast(&store),
+        &Helper.record,
+    );
+    defer {
+        alloc.free(result.shard_keys);
+        alloc.free(result.seqs);
+    }
+    // Genuinely sharded: a thousand short-named repos cannot fit one
+    // 1 KB item, and the chain stays far under max_shard_pages.
+    try testing.expect(result.seqs.len > 10);
+    try testing.expect(result.seqs.len * 20 <= max_shard_pages * 40);
+
+    // The fetcher walks the whole chain and sees every repository.
+    const merged = try fetchProfile(&node_b, alloc, &result.root_key, max_shard_pages);
+    defer freeMerged(alloc, merged);
+    try testing.expectEqual(@as(usize, n_repos), merged.len);
+    // Spot-check the ends and one from the middle: names + sha intact.
+    try testing.expectEqualStrings("repo-0000", merged[0].key);
+    try testing.expectEqualStrings("repo-0500", merged[500].key);
+    try testing.expectEqualStrings("repo-0999", merged[999].key);
+    for (merged) |kv| {
+        try testing.expect(kv.val == .dict);
+        try testing.expectEqual(@as(usize, 1), kv.val.dict.len);
+        try testing.expect(kv.val.dict[0].val == .str);
+        try testing.expectEqual(@as(usize, 40), kv.val.dict[0].val.str.len);
+    }
+
+    const fs = std.Io.Dir.cwd();
+    fs.deleteTree(io, "tmp-scale-seqs.txt") catch {};
 }

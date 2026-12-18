@@ -112,24 +112,43 @@ mapped to a disposition. Items land in the milestone that fits them.
     alias cache-owned state that re-announce-thread eviction could
     free mid-serve (serves now own fd + metainfo copy), and whole-piece
     fetch requests exceeded the 64 KiB frame cap once pieces grew.
+    **Serving landed the same day:** `git index-pack --stdin` now
+    consumes the pack *while* pieces verify (fetch overlapped with
+    git's indexing, one full pass saved), and each connection is served
+    on its own thread with pack builds off the cache mutex — a cold
+    multi-GB build no longer wedges the seeder (a 156 ms tiny clone is
+    served while a 256 MiB build runs, sha256-verified).
     *Still open:* git's own memory during the integrity gate —
     `index-pack` peaked ~0.8 GB (and a plain `git clone` of the same
     repo ~0.5 GB on the receiving side), which bounds multi-GB repos
-    by git, not by us; `index-pack --stdin` consumption while pieces
-    verify, async pack build (a cold first ask blocks the accept
-    loop), 1 GB / multi-GB measured acceptance sizes, WAN-shaping,
-    multi-peer retrieval + seeder-loss recovery.
-  - *Real network conditions* — open: latency, packet loss, bandwidth
-    caps, peers across machines; clone degrades gracefully instead of
-    wedging.
-  - *Multi-peer downloads* — open: concurrent piece retrieval from
-    more than one seeder; seeder disappearance mid-transfer recovers
-    or fails cleanly; interrupted transfers do not corrupt the target
-    repo (`git index-pack --verify` gate stays).
-  - *Profile scaling* — open: thousands of repositories per profile;
-    shard traversal cost measured; concurrent republishes serialize
-    through the persisted-seq path; a stale or broken shard chain is
-    rejected without regressing state.
+    by git, not by us; the asking client still waits for a cold build
+    (`first_reply_timeout_ms`, 120 s); 1 GB / multi-GB measured
+    acceptance sizes.
+  - *Real network conditions* — **environment-blocked**: shaping tools
+    (`tc netem`) need CAP_NET_ADMIN, denied in this environment
+    (RTNETLINK EPERM), and the cross-machine cases need a second
+    machine. The acceptance (latency/loss/caps; graceful degradation)
+    stays open pending a privileged or remote bench host — not
+    reproducible here, and not simulated dishonestly by loopback
+    delays. What this environment CAN prove — in-order streaming under
+    concurrent load, fail-over between seeders, clean git-side failure
+    on a broken stream — is covered above and in the profile/e2e
+    suites.
+  - *Multi-peer downloads* — partially landed: interrupted transfers
+    fail cleanly (a broken stream aborts `index-pack --stdin` before
+    any object commits; the repo is left untouched), and fetch paths
+    fail over to the next seeder with a fresh full download.
+    *Still open:* coordinated concurrent retrieval from more than one
+    seeder (per-piece scheduling), and resume-after-interruption.
+  - *Profile scaling* — landed: the shard chain raised to
+    `max_shard_pages = 1024` (~1 KB items; tens of thousands of
+    short-named repositories), and the
+    1000-repository publish-fetch-scale test passes through the
+    two-node loopback swarm — one sequential signed put per shard on
+    publish, one get per shard on fetch; the fetch cap propagated to
+    the helper. Concurrent republishes still serialize through the
+    persisted-seq path (unchanged); a stale or broken shard chain is
+    rejected without regressing state (pre-existing suite).
   - *Visibility & security* — open; per the feasibility research in
     `docs/TRACKERS-AND-VISIBILITY.md` — authenticated discovery,
     encrypted transport, revocation, key rotation. Stays at the
@@ -146,10 +165,11 @@ mapped to a disposition. Items land in the milestone that fits them.
   id conventions fixed, tolerant extended handshake, `metadata_size`
   advertised, BEP 9 ut_metadata server with bare-info payloads, full
   bitfield). Periodic rescan + re-announce thread keeps swarms alive
-  and announces post-startup tags. *Open:* `index-pack --stdin` streamed
-  while pieces verify + async pack build (stage 2 remainder, shared
-  with M9) for large payloads such as AI weights; worktree-side publish
-  UX; tracker-side announce interop.
+  and announces post-startup tags. *Open:* multi-file metainfo for
+  large payloads such as AI weights (the single-file storage path is
+  measured and streaming on both sides; multi-file metainfo is the
+  remaining shape, shared with M9's weights design); worktree-side
+  publish UX; tracker-side announce interop.
 
 - **M11 — project identity** (v1 landed 2026-12-18, docs/PROJECT-IDENTITY.md,
   from Mini's design): signed project descriptors as purpose-keyed
