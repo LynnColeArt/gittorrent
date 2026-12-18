@@ -73,15 +73,86 @@ first distribution shape that works *without* our remote helper at all:
 the link is a standard magnet, discovery is standard DHT, transfer is
 standard BEP 3 — only the "what do I do with the bytes" step is ours.
 
+## Third-party client compatibility: verified, not aspirational
+
+webtorrent (the client upstream was built on; installed with the
+upstream dependency tree) completes our magnets today — DHT discovery
+from our announced pack torrents, metadata via our BEP 9 ut_metadata
+server, pieces over BEP 3, and the downloaded pack git-verifies
+(`index-pack` + commit resolution). Re-run any time with
+`sh tools/magnet-interop.sh`.
+
+Getting there required three wire facts that a two-self test suite can
+never reveal — each one is invisible whenever both peers pick the same
+constants:
+
+1. The dominant BEP 10 convention (bittorrent-protocol, qBittorrent)
+   treats the `m` dict as instructions to the PEER: incoming frames
+   carry OUR advertised id, outgoing frames must carry the peer's. We
+   had it backwards; masked until a third party's ids differed.
+2. The BEP 10 extended handshake must exclude nothing (plain clients
+   advertise neither extension — ours used to reject them at the
+   handshake) and must include `metadata_size`: webtorrent starts its
+   ut_metadata fetch only after seeing it.
+3. BEP 9's metadata payload is the INFO DICT, verbatim — its sha1 must
+   equal the magnet's `xt`, and clients verify exactly that. Wrapping
+   it (as `{"info": ...}`) made the client's strip-and-re-encode hash
+   mismatch and loop on re-requests forever.
+
+## How a tracker/scanner tells gittorrent torrents from legacy ones
+
+Four independent surfaces, none requiring out-of-band knowledge:
+
+1. The magnet link itself: the `x.gt.u/r/h/b` params — anything that
+   parses the magnet sees publisher, repo, commit, and ref.
+2. The BEP 10 extended handshake now carries
+   `x_gittorrent: <40-hex publisher key>` (alongside our
+   `v: gittorrent-zig ...` string); every peer that connects observes
+   it. Note the shaping constraint: the ut_metadata payload cannot
+   carry identity (it must hash to the infohash), so the handshake is
+   the right wire surface.
+3. The info dict's `name` field follows the `gt-<sha12>.pack`
+   convention — a weak but scannerable signal.
+4. Strongest: the signed profile. Anyone can DHT-get `sha1(x.gt.u)`
+   and confirm that a profile signed by that publisher lists
+   `<repo> -> <ref> -> <commit>` matching this torrent. Provenance
+   without a central registry.
+
+## Large payloads: AI weights and friends
+
+The same magnets extend to huge blobs — but not through git packs.
+Weights are content, not commits: `git pack-objects` over multi-GB
+binaries, one infohash per 50 GB file, and today's piece engine
+holding whole packs in RAM are all non-starters. The design that fits
+the architecture:
+
+- The repo carries a signed MANIFEST: content-addressed artifact refs
+  under a `weights/` namespace — the sharded profile already makes
+  such refs publishable at any size.
+- Each artifact (or shard bucket) is its own torrent, seeded by the
+  same peer-wire machinery, distributed by the same release/latest
+  magnets: release magnets immutable per artifact version, latest
+  resolving through the publisher profile exactly as repos do.
+- The honest engineering bill, before any of that is real:
+  - disk-backed piece serving (`pread` from the seeded file; a
+    seeder's RSS must not equal the artifact size — today the piece
+    engine holds every pack in memory),
+  - disk-backed download with a piece bitmap and streaming write
+    (`magnet-clone` assembles whole packs in memory today),
+  - multi-file / opaque-blob metainfo (single-file today, and
+    `magnet-clone` assumes git pack semantics on arrival).
+
+That is the same storage-path project M9 lists for large repos; AI
+weights raise its stakes from "nice to have" to "mandatory". The
+protocol layer needs nothing new: announce, discovery, metadata, and
+transfer already speak about arbitrary content.
+
 ## Roadmap (tracked in PLAN.md M10)
 
-- **Plain third-party BitTorrent clients**: fetchable today by our
-  stack; for qBittorrent/webtorrent to complete a magnet, our seeder
-  needs a `ut_metadata` server (BEP 9) and standard bitfield
-  handshake conformance. The torrent payload (a git packfile) is
-  opaque to such clients until a companion step runs `git index-pack`.
-- **Periodic re-announce**: commit SHAs and pack torrents currently
-  announce once; real swarms need the standard announce refresh loop.
-- **Publish-side UX**: `gt magnet` printing from a worktree (resolving
-  the local daemon), and a `refs/tags/*` re-scan so newly created tags
-  are announced without a daemon restart.
+- **Landed**: ut_metadata server + BEP 10/9 conformance (verified with
+  webtorrent), full bitfield, periodic rescan + re-announce thread
+  (`GT_REANNOUNCE_MS`, default 15 min) so tags made after startup are
+  announced and swarms survive DHT decay, peer-port banner.
+- **Open**: multi-file metainfo + disk-backed transfer path (shared
+  with M9), magnet announce-side tracker interop if we ever run one,
+  worktree-side publish UX (resolving the local daemon directly).

@@ -117,14 +117,19 @@ mapped to a disposition. Items land in the milestone that fits them.
     native-protocol layer; the compat layer keeps announce strict
     opt-in.
 
-- **M10 — magnet distribution** (v1 landed 2026-12-18, docs/MAGNETS.md):
+- **M10 — magnet distribution** (v1 + compatibility landed
+  2026-12-18, docs/MAGNETS.md):
   release + latest magnets over pack torrents; daemon announces tags
   and pins tag packs; pack torrents announced by infohash;
   `gt magnet latest|release` / `gt magnet-clone` with signed-publisher
   cross-check and git integrity gates; e2e covers latest + release.
-  *Open:* ut_metadata server + bitfield conformance for plain
-  third-party BitTorrent clients; periodic re-announce loop; worktree-
-  side publish UX and tag re-scan without daemon restart.
+  **Third-party client compatibility verified with webtorrent** (BEP 10
+  id conventions fixed, tolerant extended handshake, `metadata_size`
+  advertised, BEP 9 ut_metadata server with bare-info payloads, full
+  bitfield). Periodic rescan + re-announce thread keeps swarms alive
+  and announces post-startup tags. *Open:* multi-file/disk-backed
+  transfer path (shared with M9) for large payloads such as AI
+  weights; worktree-side publish UX; tracker-side announce interop.
 
 ## Testing doctrine
 

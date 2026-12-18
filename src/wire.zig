@@ -221,9 +221,19 @@ pub const Conn = struct {
     /// The remote's locally-assigned id for `ut_gittorrent`, set after
     /// the BEP 10 exchange (0 until then).
     their_gittorrent_id: u8 = 0,
-    /// BEP 9: our local id for ut_metadata, and the peer's advertised
-    /// id for it (0 = peer advertised nothing).
+    /// BEP 9: our advertised ids for ut_metadata incoming, and the
+    /// peer's advertised id to use outgoing (0 = peer advertised
+    /// nothing). Extension ids are instructions to the peer: incoming
+    /// frames carry OUR id, outgoing frames carry theirs -- the
+    /// dominant implementation convention (bittorrent-protocol,
+    /// qBittorrent), which the two-self symmetry had masked.
     our_ut_metadata_id: u8 = 2,
+    /// BEP 9: the blob size advertised in the extended handshake
+    /// (magnet-only clients plan their ut_metadata fetch from it).
+    metadata_size: u64 = 0,
+    /// Publisher identity advertised as the x_gittorrent field of the
+    /// extended handshake (40 hex user key); null = anonymous serve.
+    publisher_hex: ?[40]u8 = null,
     their_ut_metadata_id: u8 = 0,
     /// Our locally-assigned id for `ut_gittorrent` (constant).
     our_gittorrent_id: u8 = 1,
@@ -332,11 +342,21 @@ pub const Conn = struct {
     /// structurally (protocol name, BEP 10 bit) and records which
     /// infohash they dialed, but the application decides (via the
     /// pack source) whether it actually serves it.
-    pub fn acceptOpenInto(alloc: std.mem.Allocator, io: Io, cfg: Config, stream: net.Stream) ConnError!Conn {
+    /// Handshake half of the accept path: reads the peer's handshake and
+    /// answers, leaving `rendezvous_infohash` known so callers can look
+    /// up per-torrent facts (like the BEP 9 metadata size) before the
+    /// extension handshake goes out. Finish with `exchangeExtensions`.
+    pub fn acceptBeginInto(alloc: std.mem.Allocator, io: Io, cfg: Config, stream: net.Stream) ConnError!Conn {
         var conn = Conn{ .alloc = alloc, .io = io, .cfg = cfg, .stream = stream, .self_peer_id = makePeerId(io) };
         try conn.initSockIo();
         errdefer conn.close();
         try conn.exchangeOpenHandshake();
+        return conn;
+    }
+
+    pub fn acceptOpenInto(alloc: std.mem.Allocator, io: Io, cfg: Config, stream: net.Stream) ConnError!Conn {
+        var conn = try acceptBeginInto(alloc, io, cfg, stream);
+        errdefer conn.close();
         try conn.exchangeExtensions();
         return conn;
     }
@@ -383,7 +403,7 @@ pub const Conn = struct {
         }
     }
 
-    fn exchangeExtensions(self: *Conn) ConnError!void {
+    pub fn exchangeExtensions(self: *Conn) ConnError!void {
         {
             var arena_state = std.heap.ArenaAllocator.init(self.alloc);
             defer arena_state.deinit();
@@ -394,10 +414,16 @@ pub const Conn = struct {
                 .{ .key = @constCast("ut_metadata"), .val = .{ .int = self.our_ut_metadata_id } },
             }) };
             const v_str = try arena.dupe(u8, self.cfg.client_name);
-            const dict: bencode.Value = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
-                .{ .key = @constCast("m"), .val = m_dict },
-                .{ .key = @constCast("v"), .val = .{ .str = v_str } },
-            }) };
+            var kvs: std.ArrayList(bencode.KV) = .empty;
+            try kvs.append(arena, .{ .key = @constCast("m"), .val = m_dict });
+            if (self.metadata_size != 0) {
+                try kvs.append(arena, .{ .key = @constCast("metadata_size"), .val = .{ .int = @intCast(self.metadata_size) } });
+            }
+            if (self.publisher_hex) |ph| {
+                try kvs.append(arena, .{ .key = @constCast("x_gittorrent"), .val = .{ .str = try arena.dupe(u8, ph[0..]) } });
+            }
+            try kvs.append(arena, .{ .key = @constCast("v"), .val = .{ .str = v_str } });
+            const dict: bencode.Value = .{ .dict = try kvs.toOwnedSlice(arena) };
 
             var payload: std.ArrayList(u8) = .empty;
             defer payload.deinit(arena);
@@ -552,7 +578,7 @@ pub const Conn = struct {
     pub fn sendGittorrent(self: *Conn, arena: std.mem.Allocator, value: bencode.Value) ConnError!void {
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(arena);
-        try payload.append(arena, self.our_gittorrent_id);
+        try payload.append(arena, self.their_gittorrent_id);
         const bytes = try bencode.encode(arena, value, false);
         try payload.appendSlice(arena, bytes);
         try self.sendFrame(arena, ext_msg_id, payload.items);
@@ -618,7 +644,7 @@ pub fn serveConn(self: *Conn, source: PackSource) ConnError!void {
         const f = frame orelse continue; // keepalive
         if (f.msg_id != ext_msg_id) continue; // uninterested in other msg types (M6: extended handshake refresh, etc.)
         if (f.payload.len == 0) continue;
-        if (f.payload[0] != self.their_gittorrent_id) continue;
+        if (f.payload[0] != self.our_gittorrent_id) continue;
 
         const dict = bencode.decode(arena, f.payload[1..]) catch return;
         const envelope = dictGet(dict, "gittorrent") orelse return;
@@ -699,7 +725,7 @@ pub fn requestPackTorrent(
         const f = frame orelse continue; // keepalive
         if (f.msg_id != ext_msg_id) continue;
         if (f.payload.len == 0) continue;
-        if (f.payload[0] != self.their_gittorrent_id) continue;
+        if (f.payload[0] != self.our_gittorrent_id) continue;
 
         const dict = bencode.decode(arena, f.payload[1..]) catch return error.ProtocolMalformed;
         const envelope = dictGet(dict, "gittorrent") orelse return error.ProtocolMalformed;
@@ -734,7 +760,7 @@ pub fn requestPack(
         const f = frame orelse continue; // keepalive
         if (f.msg_id != ext_msg_id) continue;
         if (f.payload.len == 0) continue;
-        if (f.payload[0] != self.their_gittorrent_id) continue;
+        if (f.payload[0] != self.our_gittorrent_id) continue;
 
         const dict = bencode.decode(arena, f.payload[1..]) catch return error.ProtocolMalformed;
         const envelope = dictGet(dict, "gittorrent") orelse return error.ProtocolMalformed;
@@ -1117,6 +1143,9 @@ pub const TorrentPack = struct {
     bytes: []const u8,
     /// Metainfo for it (name should be stable per pack).
     info_bencoded: []const u8,
+    /// Publisher identity for the extended handshake's x_gittorrent
+    /// field (40 hex user key); null = anonymous serve.
+    publisher_hex: ?[40]u8 = null,
 };
 
 /// Torrent-mode serve loop: requestMeta -> torrentMeta; BEP 3 piece
@@ -1162,17 +1191,11 @@ pub fn serveTorrentConn(
         try self.writeAll(out.items);
     }
 
-    // BEP 9 metadata blob, built once per connection: a magnet-only
-    // client needs {"info": <info dict>} as the metadata payload for
-    // ut_metadata requests.
-    var blob_arena = std.heap.ArenaAllocator.init(self.alloc);
-    defer blob_arena.deinit();
-    const meta_blob: []const u8 = blk: {
-        const env: bencode.Value = .{ .dict = try blob_arena.allocator().dupe(bencode.KV, &[_]bencode.KV{
-            .{ .key = @constCast("info"), .val = .{ .str = try blob_arena.allocator().dupe(u8, pack.info_bencoded) } },
-        }) };
-        break :blk try bencode.encode(blob_arena.allocator(), env, false);
-    };
+    // BEP 9: the metadata payload is the bencoded info dict, VERBATIM
+    // -- its sha1 must equal the magnet's xt, because magnet-only
+    // clients verify exactly that. Identity fields do NOT belong here
+    // (they would break the hash); they ride the extended handshake.
+    const meta_blob: []const u8 = pack.info_bencoded;
 
     while (true) {
         const frame = self.readFrame(arena_state.allocator(), self.cfg.msg_timeout_ms) catch |err| switch (err) {
@@ -1190,7 +1213,7 @@ pub fn serveTorrentConn(
                 // when the piece is out of range. Their frames carry
                 // their advertised id, per the BEP 10 convention used
                 // throughout this file.
-                if (self.their_ut_metadata_id != 0 and f.payload[0] == self.their_ut_metadata_id) {
+                if (f.payload[0] == self.our_ut_metadata_id) {
                     const d = arena_state.allocator();
                     const um = bencode.decode(d, f.payload[1..]) catch {
                         _ = arena_state.reset(.retain_capacity);
@@ -1212,7 +1235,7 @@ pub fn serveTorrentConn(
                     // arena resets wholesale between iterations, after
                     // the bytes are on the wire.
                     var reply: std.ArrayList(u8) = .empty;
-                    try reply.append(d, self.our_ut_metadata_id);
+                    try reply.append(d, self.their_ut_metadata_id);
                     const offset = std.math.cast(usize, piece.int) orelse {
                         _ = arena_state.reset(.retain_capacity);
                         continue;
@@ -1242,7 +1265,7 @@ pub fn serveTorrentConn(
                     _ = arena_state.reset(.retain_capacity);
                     continue;
                 }
-                if (f.payload[0] != self.their_gittorrent_id) continue;
+                if (f.payload[0] != self.our_gittorrent_id) continue;
                 // Decode and answer in a private arena: resetting the
                 // frame arena here would free `f`'s payload while we are
                 // still decoding it (the benchmark's multi-piece pack
@@ -1256,7 +1279,7 @@ pub fn serveTorrentConn(
                     const meta_env = try gittorrentEnvelope(d, "torrentMeta", .{ .str = try d.dupe(u8, pack.info_bencoded) });
                     var payload: std.ArrayList(u8) = .empty;
                     defer payload.deinit(d);
-                    try payload.append(d, self.our_gittorrent_id);
+                    try payload.append(d, self.their_gittorrent_id);
                     const bytes = try bencode.encode(d, meta_env, false);
                     try payload.appendSlice(d, bytes);
                     try self.sendFrame(d, ext_msg_id, payload.items);
@@ -1321,7 +1344,7 @@ pub fn torrentDownload(
         const meta_req = try gittorrentEnvelope(arena, "requestMeta", .{ .int = 1 });
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(arena);
-        try payload.append(arena, conn.our_gittorrent_id);
+        try payload.append(arena, conn.their_gittorrent_id);
         const bytes = try bencode.encode(arena, meta_req, false);
         try payload.appendSlice(arena, bytes);
         try appendFrame(arena, &out, ext_msg_id, payload.items);
@@ -1584,15 +1607,11 @@ test "ut_metadata: a magnet-only client fetches the metainfo (BEP 9)" {
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
     defer frame_arena.deinit();
 
-    // The metadata blob the server must serve: {"info": <info dict>}.
-    var exp_arena = std.heap.ArenaAllocator.init(alloc);
-    defer exp_arena.deinit();
-    const expected_blob = blk: {
-        const env: bencode.Value = .{ .dict = try exp_arena.allocator().dupe(bencode.KV, &[_]bencode.KV{
-            .{ .key = @constCast("info"), .val = .{ .str = try exp_arena.allocator().dupe(u8, meta.info_bencoded) } },
-        }) };
-        break :blk try bencode.encode(exp_arena.allocator(), env, false);
-    };
+    // BEP 9: the metadata payload is the INFO DICT itself -- its sha1
+    // must equal the magnet's infohash, because magnet-only clients
+    // verify exactly that before accepting metadata.
+    const expected_blob = meta.info_bencoded;
+    try testing.expectEqualSlices(u8, &pack_ih, &meta.infohash);
 
     // request piece 0 under our own advertised id
     var ra = frame_arena.allocator();
@@ -1636,6 +1655,9 @@ test "ut_metadata: a magnet-only client fetches the metainfo (BEP 9)" {
                 const chunk = f.payload[dict_end..];
                 const expect_chunk = expected_blob[0..chunk.len];
                 try testing.expectEqualSlices(u8, expect_chunk, chunk);
+                var blob_sha: [20]u8 = undefined;
+                std.crypto.hash.Sha1.hash(expected_blob, &blob_sha, .{});
+                try testing.expectEqualSlices(u8, blob_sha[0..], &pack_ih);
                 verified = true;
             },
             else => {},

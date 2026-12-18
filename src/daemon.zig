@@ -20,6 +20,7 @@ const Io = std.Io;
 const net = std.Io.net;
 const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
+const bencode = @import("bencode.zig");
 const bep44 = @import("bep44.zig");
 const profile_mod = @import("profile.zig");
 const packdriver = @import("packdriver.zig");
@@ -361,17 +362,21 @@ fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
 
 /// The M6 torrent source: matches a pack-torrent connection's
 /// rendezvous infohash against the cached metainfo entries.
-fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.TorrentPack {
-    const d: *Daemon = @ptrCast(@alignCast(ctx));
+pub fn torrentPackFor(d: *Daemon, infohash: *const [20]u8) ?wire.TorrentPack {
     d.mu.lockUncancelable(d.io);
     defer d.mu.unlock(d.io);
     for (d.cache.items) |*entry| {
         const m = entry.meta orelse continue;
         if (std.mem.eql(u8, &m.infohash, infohash)) {
-            return .{ .bytes = entry.pack, .info_bencoded = m.info_bencoded };
+            return .{ .bytes = entry.pack, .info_bencoded = m.info_bencoded, .publisher_hex = d.root_key_hex };
         }
     }
     return null;
+}
+
+fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.TorrentPack {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    return torrentPackFor(d, infohash);
 }
 
 /// sendTorrent for `sha_hex`: builds/caches the pack + metainfo.
@@ -443,17 +448,23 @@ pub fn serveLoop(d: *Daemon) void {
             stream.close(d.io);
             return;
         }
-        var conn = wire.Conn.acceptOpenInto(d.alloc, d.io, .{}, stream) catch {
+        // Handshake first: the rendezvous infohash tells us which
+        // pack is requested, and its metadata size must already be in
+        // the BEP 10 handshake for magnet-only clients (BEP 9).
+        var conn = wire.Conn.acceptBeginInto(d.alloc, d.io, .{}, stream) catch {
             stream.close(d.io);
             continue;
         };
-        // A pack-torrent connection carries the pack's real infohash;
-        // commit-sha connections carry the announce rendezvous key.
-        const is_torrent = blk: {
-            const src = wire.TorrentSource{ .ctx = d, .packForInfohash = torrentSourceForInfohash };
-            break :blk src.packForInfohash(src.ctx, &conn.rendezvous_infohash) != null;
+        const tp = torrentPackFor(d, &conn.rendezvous_infohash);
+        if (tp != null) {
+            conn.metadata_size = tp.?.info_bencoded.len;
+            conn.publisher_hex = tp.?.publisher_hex;
+        }
+        conn.exchangeExtensions() catch {
+            conn.close();
+            continue;
         };
-        if (is_torrent) {
+        if (tp != null) {
             wire.serveTorrentConn(&conn, .{ .ctx = d, .packForInfohash = torrentSourceForInfohash }) catch {};
         } else {
             serveConnIgnoring(&conn, d);

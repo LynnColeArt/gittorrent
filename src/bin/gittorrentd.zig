@@ -10,7 +10,7 @@
 //!   GT_REANNOUNCE_MS  rescan + DHT re-announce cadence (default 900000; 0 off)
 //!
 //! On startup it prints two discovery lines for operators/scripts:
-//!   `dht-port <n>` and `user-key <40 hex>`
+//!   `dht-port <n>`, `user-key <40 hex>`, and `peer-port <n>`
 
 const std = @import("std");
 const Io = std.Io;
@@ -95,6 +95,7 @@ pub fn main(init: std.process.Init) !void {
     const hex = d.root_key_hex;
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: dht-port {d}\n", .{dht_port}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{hex}));
+    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: peer-port {d}\n", .{daemon_mod.ownPeerPortOf(&d)}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: serving\n", .{}));
     // Periodic rescan + re-announce keeps long-lived repos and their
     // pack torrents discoverable (and picks up tags made after start).
