@@ -1644,6 +1644,33 @@ pub fn torrentDownloadInto(
     try torrentDownloadCore(alloc, io, peer_addr, pack_infohash, timeout_ms, .{ .ctx = &c, .writeAt = Ctx.writeAt });
 }
 
+/// Pure-stream sink: verified pieces append to a writer in pack order
+/// (the single-peer in-order promise). This is what feeds
+/// `git index-pack --stdin` while pieces verify, overlapping git's
+/// work with the transfer.
+pub fn torrentDownloadIntoStream(
+    alloc: std.mem.Allocator,
+    io: Io,
+    peer_addr: dht_mod.Addr,
+    pack_infohash: *const [id_len]u8,
+    timeout_ms: u64,
+    writer: *Io.Writer,
+) ConnError!void {
+    const Ctx = struct {
+        w: *Io.Writer,
+        appended: usize = 0,
+
+        fn writeAt(ctx: *anyopaque, offset: usize, bytes: []const u8) error{SinkFailed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (offset != c.appended) return error.SinkFailed;
+            c.w.writeAll(bytes) catch return error.SinkFailed;
+            c.appended += bytes.len;
+        }
+    };
+    var c = Ctx{ .w = writer };
+    try torrentDownloadCore(alloc, io, peer_addr, pack_infohash, timeout_ms, .{ .ctx = &c, .writeAt = Ctx.writeAt });
+}
+
 // ---------------------------------------------------------------------------
 // Regression: the piece server must honor the requested index. Found when
 // benchmarking against upstream (a multi-piece pack made the seeder serve

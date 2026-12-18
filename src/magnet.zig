@@ -376,8 +376,9 @@ pub fn cloneFromMagnet(
         verified = true;
     }
 
-    // Git plumbing: fresh repository, then the pack streams into the
-    // object store as pieces verify, index-pack closes over it. The
+    // Git plumbing: fresh repository, then the pack streams into
+    // `git index-pack --stdin` as pieces verify — git indexes while we
+    // download and commits the pack only on a clean stream end. The
     // profile cross-check above runs FIRST, so a publisher mismatch
     // never downloads anything.
     {
@@ -385,14 +386,16 @@ pub fn cloneFromMagnet(
         fs.createDirPath(io, target_dir) catch return error.Io;
     }
     try runPlainGit(alloc, io, &.{ "init", "-q", target_dir });
-    const pack_path = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack/gt-magnet.pack", .{target_dir});
-    {
-        const pack_rel = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack", .{target_dir});
-        const fs = Io.Dir.cwd();
-        fs.createDirPath(io, pack_rel) catch return error.Io;
-    }
-    try fetchPackInto(alloc, io, node, arena, params, pack_path);
-    try runGit(alloc, io, target_dir, &.{ "index-pack", pack_path });
+    const git_dir = try std.fmt.allocPrint(arena, "{s}/.git", .{target_dir});
+    const index_argv = [_][]const u8{ "git", "--git-dir", git_dir, "index-pack", "--stdin" };
+    var ip = packdriver.indexPackStdinStart(io, &index_argv) catch return error.GitFailed;
+    var done = false;
+    defer if (!done) ip.abandon(io);
+    var wbuf: [8192]u8 = undefined;
+    var w = ip.child.stdin.?.writer(io, &wbuf);
+    try fetchPackInto(alloc, io, node, arena, params, &w.interface);
+    ip.finish(io, &w.interface) catch return error.GitFailed;
+    done = true;
 
     var head_out: ?[hex_len]u8 = null;
     if (params.head_hex) |head| {
@@ -427,16 +430,16 @@ pub fn cloneFromMagnet(
 }
 
 /// DHT discovery first (the seeder announces its pack torrents),
-/// `x.pe` hints as fallback. The pack streams into `pack_path` as
-/// pieces verify (stage-2 fetcher: nothing pack-sized in memory).
-/// On any failure the partial file is removed.
+/// `x.pe` hints as fallback. Verified pieces stream into `w` in pack
+/// order (stage-2 fetcher feeds `git index-pack --stdin`; nothing
+/// pack-sized in memory).
 fn fetchPackInto(
     alloc: std.mem.Allocator,
     io: Io,
     node: *dht_mod.Dht,
     arena: std.mem.Allocator,
     params: Params,
-    pack_path: []const u8,
+    w: *std.Io.Writer,
 ) MagnetError!void {
     var ih20: [id_len]u8 = undefined;
     hex.decodeBytes20(&ih20, &params.infohash_hex) catch return error.BadMagnet;
@@ -455,23 +458,22 @@ fn fetchPackInto(
             const colon = std.mem.lastIndexOfScalar(u8, hint, ':') orelse continue;
             const port = std.fmt.parseInt(u16, hint[colon + 1 ..], 10) catch continue;
             const ip4 = net.Ip4Address.parse(hint[0..colon], port) catch continue;
-            try addrs.append(arena, .{ .ip = ip4.bytes, .port = port });
+            try addrs.append(arena, .{ .ip = ip4.bytes, .port = ip4.port });
         }
     }
     if (addrs.items.len == 0) return error.NoPeers;
 
-    const fs = Io.Dir.cwd();
-    const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch return error.Io;
-    defer f.close(io);
-    // The next peer attempt truncates and starts over, so a failed
-    // download never leaves a half-verified pack looking complete;
-    // on a last-peer failure the file goes away entirely.
-    errdefer fs.deleteFile(io, pack_path) catch {};
+    // Per-peer fresh downloads: a mid-transfer failure (timeout, hash
+    // mismatch, seeder disappearance) tries the next seeder from
+    // scratch — git receives nothing from a failed attempt (broken
+    // stream aborts index-pack before any object commits).
+    var fed = false;
     for (addrs.items) |addr| {
-        wire.torrentDownloadInto(alloc, io, addr, &ih20, 5_000, f) catch continue;
-        return;
+        wire.torrentDownloadIntoStream(alloc, io, addr, &ih20, 5_000, w) catch continue;
+        fed = true;
+        break;
     }
-    return error.NoPeers;
+    if (!fed) return error.NoPeers;
 }
 
 /// Runs git against the freshly built repository. `--git-dir`/`--work-

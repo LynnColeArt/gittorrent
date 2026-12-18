@@ -114,6 +114,52 @@ pub fn indexPack(alloc: std.mem.Allocator, io: Io, pack_path: []const u8) Driver
     try checkTerm(res.term);
 }
 
+/// Streaming form: `git index-pack --stdin` running while the pack is
+/// still on the wire. The caller spawns (`indexPackStdinStart`), builds
+/// a writer over `entry.child.stdin` with a buffer the caller owns,
+/// feeds verified pieces through it as they verify, then calls
+/// `finish` (flush + close + wait + exit check). git writes the pack +
+/// .idx into its object store only on SUCCESS — a broken or truncated
+/// stream fails cleanly and leaves the repo untouched, so the
+/// interrupted-transfer guarantee stays git's own. `argv` is
+/// caller-owned and must outlive `wait`; typically
+/// `git index-pack --stdin`, optionally `--git-dir`-prefixed.
+pub const IndexPackStdin = struct {
+    child: std.process.Child,
+
+    pub fn finish(self: *IndexPackStdin, io: Io, writer: *Io.Writer) DriverError!void {
+        const stdin = self.child.stdin orelse return error.GitFailed;
+        writer.flush() catch return error.Io;
+        stdin.close(io);
+        self.child.stdin = null;
+        const term = try self.child.wait(io);
+        try checkTerm(term);
+    }
+
+    /// Error path for the caller: cut the stream so git fails cleanly
+    /// (and reaps), never leaving a wedged child or unverified objects.
+    pub fn abandon(self: *IndexPackStdin, io: Io) void {
+        if (self.child.stdin) |stdin| {
+            stdin.close(io);
+            self.child.stdin = null;
+        }
+        if (self.child.wait(io)) |_| {} else |_| {}
+    }
+};
+
+/// Starts `git index-pack --stdin` with `argv` (caller-owned; must
+/// outlive the child). The child's stderr is inherited so failures are
+/// operator-visible.
+pub fn indexPackStdinStart(io: Io, argv: []const []const u8) DriverError!IndexPackStdin {
+    const child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    return .{ .child = child };
+}
+
 /// Runs `git index-pack --verify <pack>`.
 pub fn verifyPack(alloc: std.mem.Allocator, io: Io, pack_path: []const u8) DriverError!void {
     const res = try std.process.run(alloc, io, .{ .argv = &.{ "git", "index-pack", "--verify", pack_path } });

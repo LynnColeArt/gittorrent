@@ -101,7 +101,7 @@ pub fn resolveProfileRepo(
 ) HelperError![]const bencode.KV {
     var key: [20]u8 = undefined;
     hex.decodeBytes20(&key, root_hex) catch return error.BadUrl;
-    const merged = profile_mod.fetchProfile(node, arena, &key, 50) catch return error.Io;
+    const merged = profile_mod.fetchProfile(node, arena, &key, profile_mod.max_shard_pages) catch return error.Io;
     for (merged) |kv| {
         if (std.mem.eql(u8, kv.key, repo)) {
             const refs = kv.val;
@@ -115,12 +115,15 @@ pub fn resolveProfileRepo(
 /// Fetches one commit's pack over the peer wire and lands it in the
 /// repo's object store. cwd must be the repository (git guarantees
 /// that for remote helpers).
+/// Fetches one commit's pack over the peer wire and lands it in the
+/// repo's object store. The pack streams into `git index-pack --stdin`,
+/// which inherits GIT_DIR from git (helpers run with it set; during
+/// `git clone` the helper's cwd is the caller's — irrelevant here).
 fn fetchSha(
     alloc: std.mem.Allocator,
     io: Io,
     node: *dht_mod.Dht,
     sha_hex: []const u8,
-    git_dir_env: []const u8,
 ) (HelperError || FsError)!void {
     if (sha_hex.len != hex_len) return error.BadUrl;
     var sha20: [20]u8 = undefined;
@@ -137,36 +140,31 @@ fn fetchSha(
         var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, dest_addr, sha20) catch continue;
         defer conn.close();
 
-        // The pack streams straight into the object store's pack file
-        // (stage-2 fetcher: verified pieces land on disk as they
-        // verify; nothing pack-sized lives in helper memory). git sets
-        // GIT_DIR for helpers (including during `git clone`, where the
-        // helper's cwd is the caller's, not the destination).
-        const fs = std.Io.Dir.cwd();
-        var dir_buf: [256]u8 = undefined;
-        const objects_dir = if (git_dir_env.len > 0)
-            std.fmt.bufPrint(&dir_buf, "{s}/objects/pack", .{git_dir_env}) catch return error.Io
-        else
-            ".git/objects/pack";
-        try fs.createDirPath(io, objects_dir);
-        var path_buf: [256]u8 = undefined;
-        const pack_path = std.fmt.bufPrint(&path_buf, "{s}/gt-{s}.pack", .{ objects_dir, sha_hex }) catch return error.Io;
-
-        const FileSink = struct {
-            io: Io,
-            file: std.Io.File,
-            offset: usize = 0,
+        // The pack streams into `git index-pack --stdin` while pieces
+        // verify (stage-2 fetcher: nothing pack-sized in helper memory,
+        // and git starts indexing as bytes arrive). git sets GIT_DIR
+        // for helpers (including during `git clone`, where the helper's
+        // cwd is the caller's, not the destination), so the plain argv
+        // form lands the pack in the right object store. git commits
+        // the pack + .idx only on a clean stream end — a broken or
+        // mismatched transfer leaves the repo untouched.
+        var wbuf: [8192]u8 = undefined;
+        const argv = [_][]const u8{ "git", "index-pack", "--stdin" };
+        var ip = packdriver.indexPackStdinStart(io, &argv) catch {
+            Io.File.writeStreamingAll(Io.File.stderr(), io, "gt-helper: index-pack failed to start\n") catch {};
+            continue;
+        };
+        var w = ip.child.stdin.?.writer(io, &wbuf);
+        const StdinSink = struct {
+            w: *std.Io.Writer,
 
             fn bytes(ctx: *anyopaque, data: []const u8) error{SinkFailed}!void {
                 const s: *@This() = @ptrCast(@alignCast(ctx));
-                s.file.writePositionalAll(s.io, data, s.offset) catch return error.SinkFailed;
-                s.offset += data.len;
+                s.w.writeAll(data) catch return error.SinkFailed;
             }
         };
-        const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch return error.Io;
-        defer f.close(io);
-        var sink = FileSink{ .io = io, .file = f };
-        _ = wire.requestPackInto(&conn, sha_hex[0..hex_len], .{ .ctx = &sink, .bytes = FileSink.bytes }) catch |e| {
+        var sink = StdinSink{ .w = &w.interface };
+        _ = wire.requestPackInto(&conn, sha_hex[0..hex_len], .{ .ctx = &sink, .bytes = StdinSink.bytes }) catch |e| {
             // Remote-helper stderr is operator-visible (git passes it
             // through); a masked failure here cost a debugging session.
             var eb: [96]u8 = undefined;
@@ -174,11 +172,13 @@ fn fetchSha(
                 peer.addr.ip[0], peer.addr.ip[1], peer.addr.ip[2], peer.addr.ip[3], peer.addr.port, e,
             }) catch "gt-helper: peer failed\n";
             Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
+            ip.abandon(io);
             continue;
         };
-        if (sink.offset == 0) continue; // unknown sha: seeder gave nothing
-
-        try packdriver.indexPack(alloc, io, pack_path);
+        ip.finish(io, &w.interface) catch {
+            Io.File.writeStreamingAll(Io.File.stderr(), io, "gt-helper: index-pack rejected the transferred pack\n") catch {};
+            continue;
+        };
         return;
     }
     return error.NoPeers;
@@ -190,7 +190,9 @@ fn fetchSha(
 
 /// Runs the helper protocol over our own stdio. `argv` is the url the
 /// user cloned (the remote name is irrelevant here).
-pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstrap_raw: []const u8, git_dir_env: []const u8) anyerror!void {
+/// Runs the helper protocol over our own stdio. `argv` is the url the
+/// user cloned (the remote name is irrelevant here).
+pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstrap_raw: []const u8) anyerror!void {
     const stdout = Io.File.stdout();
     const stdin = Io.File.stdin();
 
@@ -239,7 +241,7 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
             const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
             const sha = rest[0..space];
             try ensureNode(alloc, io, &node, bootstrap_raw);
-            try fetchSha(alloc, io, node.?, sha, git_dir_env);
+            try fetchSha(alloc, io, node.?, sha);
             try writeOut(stdout, io, "\n");
             continue;
         }
