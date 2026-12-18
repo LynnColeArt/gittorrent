@@ -439,16 +439,21 @@ pub const Dht = struct {
         }
     }
 
-    /// One KRPC exchange, bounded by `timeout_ms`. On success returns
-    /// the `r` dict, which aliases `arena`.
-    fn rpcCall(
+    /// One outstanding query. Created by `rpcSend`, consumed by
+    /// `rpcAwait`, always released with `rpcDrop`.
+    const RpcTicket = struct {
+        key: u16,
+        entry: *Pending,
+    };
+
+    /// Registers a transaction and sends the query without waiting.
+    fn rpcSend(
         self: *Dht,
         arena: std.mem.Allocator,
         to: Addr,
         method: []const u8,
         args: bencode.Value,
-        timeout_ms: u64,
-    ) RpcError!bencode.Value {
+    ) RpcError!RpcTicket {
         // Register a transaction: create first, then take the lock once.
         const entry = try self.alloc.create(Pending);
         entry.* = .{};
@@ -462,29 +467,54 @@ pub const Dht = struct {
             };
         };
         self.mu.unlock(self.io);
-        defer {
-            self.mu.lockUncancelable(self.io);
-            _ = self.pending.remove(key);
-            self.mu.unlock(self.io);
-            self.alloc.destroy(entry);
-        }
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(arena);
         const tid = std.mem.toBytes(std.mem.nativeToBig(u16, key));
-        try appendQuery(arena, &out, &tid, method, args);
-        try self.sendTo(to, out.items);
+        appendQuery(arena, &out, &tid, method, args) catch |e| {
+            self.mu.lockUncancelable(self.io);
+            _ = self.pending.remove(key);
+            self.mu.unlock(self.io);
+            self.alloc.destroy(entry);
+            return e;
+        };
+        self.sendTo(to, out.items) catch |e| {
+            self.mu.lockUncancelable(self.io);
+            _ = self.pending.remove(key);
+            self.mu.unlock(self.io);
+            self.alloc.destroy(entry);
+            return e;
+        };
+        return .{ .key = key, .entry = entry };
+    }
 
-        const deadline_ms = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
+    /// Releases a ticket without consuming a reply (abandoned batch
+    /// members, send/await failures).
+    fn rpcDrop(self: *Dht, ticket: RpcTicket) void {
+        self.mu.lockUncancelable(self.io);
+        _ = self.pending.remove(ticket.key);
+        self.mu.unlock(self.io);
+        self.alloc.destroy(ticket.entry);
+    }
+
+    /// Waits for a sent query, bounded by an absolute deadline (shared
+    /// by all tickets of one batch). Returns the `r` dict, which
+    /// aliases `arena`.
+    fn rpcAwait(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        ticket: RpcTicket,
+        deadline_ms: i64,
+    ) RpcError!bencode.Value {
         var resp_bytes: []const u8 = &.{};
         while (true) {
             self.mu.lockUncancelable(self.io);
-            const done = entry.done.load(.acquire);
-            const len = entry.raw_len;
+            const done = ticket.entry.done.load(.acquire);
+            const len = ticket.entry.raw_len;
             self.mu.unlock(self.io);
             if (done) {
                 // The receive thread writes nothing after setting `done`.
-                resp_bytes = try arena.dupe(u8, entry.raw[0..len]);
+                resp_bytes = try arena.dupe(u8, ticket.entry.raw[0..len]);
                 break;
             }
             if (nowMs(self.io) >= deadline_ms) return error.Timeout;
@@ -499,6 +529,37 @@ pub const Dht = struct {
         if (std.mem.eql(u8, y, "e")) return error.InvalidResponse;
         if (!std.mem.eql(u8, y, "r")) return error.InvalidResponse;
         return dictGet(v, "r") orelse error.InvalidResponse;
+    }
+
+    /// One KRPC exchange, bounded by `timeout_ms`. On success returns
+    /// the `r` dict, which aliases `arena`.
+    fn rpcCall(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        to: Addr,
+        method: []const u8,
+        args: bencode.Value,
+        timeout_ms: u64,
+    ) RpcError!bencode.Value {
+        const ticket = try self.rpcSend(arena, to, method, args);
+        defer self.rpcDrop(ticket);
+        const deadline_ms = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
+        return self.rpcAwait(arena, ticket, deadline_ms);
+    }
+
+    /// Drops a routing-table entry. Queries evict nodes that fail to
+    /// answer: a table full of unreachable nodes poisons every fresh
+    /// lookup seeded from it (each dead candidate costs a timeout), so
+    /// an unanswered node is out until it talks to us again.
+    fn evictNode(self: *Dht, addr: Addr) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.table.items, 0..) |n, i| {
+            if (n.addr.eql(addr)) {
+                _ = self.table.swapRemove(i);
+                return;
+            }
+        }
     }
 
     pub fn ping(self: *Dht, to: Addr) RpcError!void {
@@ -523,7 +584,13 @@ pub const Dht = struct {
 
     /// Iterative `get_peers`. Returns locally stored peers plus every
     /// peer discovered in the swarm, and the token-bearing responders.
-    pub fn getPeers(self: *Dht, infohash: NodeId) RpcError!GetPeersResult {
+    /// Each round queries up to `lookup_alpha` candidates concurrently
+    /// (one shared deadline for the batch): a dead candidate costs its
+    /// timeout once per batch, not a stack of sequential round trips.
+    /// With `stop_on_values`, the walk ends as soon as any peer is
+    /// discovered — the fetch path only needs a peer, not full
+    /// convergence.
+    pub fn getPeers(self: *Dht, infohash: NodeId, stop_on_values: bool) RpcError!GetPeersResult {
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -565,23 +632,43 @@ pub const Dht = struct {
             std.mem.sort(usize, ids.items, &sort_ctx, candLess);
             const batch = @min(self.cfg.lookup_alpha, ids.items.len);
 
+            // Send the whole batch, then wait on all of it together.
+            const OpenQuery = struct { cand: usize, ticket: RpcTicket };
+            var open: std.ArrayList(OpenQuery) = .empty;
+            defer open.deinit(arena);
             for (ids.items[0..batch]) |i| {
                 cands.items[i].queried = true;
                 const args = try getPeersArgs(arena, self.id, infohash);
-                const resp = self.rpcCall(arena, cands.items[i].addr, "get_peers", args, self.cfg.rpc_timeout_ms) catch {
-                    // Unreachable/timeout: try the next candidate. OOM is
-                    // swallowed by design here; DHT lookups are best-effort.
+                const ticket = self.rpcSend(arena, cands.items[i].addr, "get_peers", args) catch |e| {
+                    // A send failure means the node is unreachable now;
+                    // treat it like a timeout for table hygiene.
+                    if (e == error.OutOfMemory) return error.OutOfMemory;
+                    self.evictNode(cands.items[i].addr);
                     continue;
                 };
+                try open.append(arena, .{ .cand = i, .ticket = ticket });
+            }
+            const batch_deadline = nowMs(self.io) + @as(i64, @intCast(self.cfg.rpc_timeout_ms));
+
+            for (open.items) |*o| {
+                const resp = self.rpcAwait(arena, o.ticket, batch_deadline) catch |e| {
+                    if (e == error.Timeout) self.evictNode(cands.items[o.cand].addr);
+                    continue;
+                };
+                if (stop_on_values and peers.items.len > 0) {
+                    // A peer was already found; stop waiting on the rest
+                    // of the batch (their tickets are dropped by defer).
+                    break;
+                }
                 const their_id = nodeIdOf(resp) catch continue;
 
-                cands.items[i].id = their_id;
-                self.insertNode(.{ .id = their_id, .addr = cands.items[i].addr, .last_seen_ms = nowMs(self.io) });
+                cands.items[o.cand].id = their_id;
+                self.insertNode(.{ .id = their_id, .addr = cands.items[o.cand].addr, .last_seen_ms = nowMs(self.io) });
 
                 if (dictStr(resp, "token")) |tok| {
                     if (tok.len == token_len) {
-                        cands.items[i].token = tok[0..token_len].*;
-                        cands.items[i].has_token = true;
+                        cands.items[o.cand].token = tok[0..token_len].*;
+                        cands.items[o.cand].has_token = true;
                     }
                 }
 
@@ -609,6 +696,7 @@ pub const Dht = struct {
                     }
                 }
             }
+            if (stop_on_values and peers.items.len > 0) break;
         }
 
         // Hand out owned results.
@@ -630,7 +718,7 @@ pub const Dht = struct {
     /// presence is stored locally as well, so this node can serve the
     /// hash immediately.
     pub fn announcePeer(self: *Dht, infohash: NodeId, port: u16) RpcError!usize {
-        const res = try self.getPeers(infohash);
+        const res = try self.getPeers(infohash, false);
         defer self.freeResult(res);
 
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
@@ -640,7 +728,10 @@ pub const Dht = struct {
         var ok: usize = 0;
         for (res.responders) |r| {
             const args = try announceArgs(arena, self.id, infohash, port, r.token);
-            const resp = self.rpcCall(arena, r.addr, "announce_peer", args, self.cfg.rpc_timeout_ms) catch continue;
+            const resp = self.rpcCall(arena, r.addr, "announce_peer", args, self.cfg.rpc_timeout_ms) catch |e| {
+                if (e == error.Timeout) self.evictNode(r.addr);
+                continue;
+            };
             const their_id = nodeIdOf(resp) catch continue;
             self.insertNode(.{ .id = their_id, .addr = r.addr, .last_seen_ms = nowMs(self.io) });
             ok += 1;
@@ -939,7 +1030,10 @@ pub const Dht = struct {
                 var tgt_kv: [1]bencode.KV = undefined;
                 tgt_kv[0] = .{ .key = @constCast("target"), .val = .{ .str = try arena.dupe(u8, &target) } };
                 const args = try nodeIdArgs(arena, self.id, &tgt_kv);
-                const resp = self.rpcCall(arena, cands.items[i].addr, "find_node", args, self.cfg.rpc_timeout_ms) catch continue;
+                const resp = self.rpcCall(arena, cands.items[i].addr, "find_node", args, self.cfg.rpc_timeout_ms) catch |e| {
+                    if (e == error.Timeout) self.evictNode(cands.items[i].addr);
+                    continue;
+                };
                 const their_id = nodeIdOf(resp) catch continue;
                 self.insertNode(.{ .id = their_id, .addr = cands.items[i].addr, .last_seen_ms = nowMs(self.io) });
                 cands.items[i].id = their_id;
@@ -1050,7 +1144,10 @@ pub const Dht = struct {
 
         var ok: usize = 0;
         for (addresses) |addr| {
-            const resp = self.rpcCall(arena, addr, "put", args, self.cfg.rpc_timeout_ms) catch continue;
+            const resp = self.rpcCall(arena, addr, "put", args, self.cfg.rpc_timeout_ms) catch |e| {
+                if (e == error.Timeout) self.evictNode(addr);
+                continue;
+            };
             const their_id = nodeIdOf(resp) catch continue;
             self.insertNode(.{ .id = their_id, .addr = addr, .last_seen_ms = nowMs(self.io) });
             ok += 1;
@@ -1113,7 +1210,10 @@ pub const Dht = struct {
                 tgt_kv[0] = .{ .key = @constCast("target"), .val = .{ .str = try arena.dupe(u8, &target.*) } };
                 tgt_kv[1] = .{ .key = @constCast("seq"), .val = .{ .int = 0 } };
                 const args = try nodeIdArgs(arena, self.id, &tgt_kv);
-                const resp = self.rpcCall(arena, addr, "get", args, self.cfg.rpc_timeout_ms) catch continue;
+                const resp = self.rpcCall(arena, addr, "get", args, self.cfg.rpc_timeout_ms) catch |e| {
+                    if (e == error.Timeout) self.evictNode(addr);
+                    continue;
+                };
                 const their_id = nodeIdOf(resp) catch continue;
                 self.insertNode(.{ .id = their_id, .addr = addr, .last_seen_ms = nowMs(self.io) });
                 if (dictGet(resp, "nodes")) |nodes_field| {
@@ -1615,8 +1715,10 @@ test "two nodes: bootstrap, announce, getPeers" {
     const announced = try node_a.announcePeer(infohash, 30000);
     try testing.expect(announced >= 1);
 
-    // B must now serve A's presence for that hash.
-    const res = try node_b.getPeers(infohash);
+    // B must now serve A's presence for that hash. The announce path
+    // uses full iterative lookups (token collection), not the fetch
+    // fast path.
+    const res = try node_b.getPeers(infohash, false);
     defer node_b.freeResult(res);
     try testing.expect(res.peers.len >= 1);
     var found = false;

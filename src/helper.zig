@@ -142,8 +142,9 @@ fn fetchSha(
     var sha20: [20]u8 = undefined;
     decodeHex20(&sha20, sha_hex) catch return error.BadUrl;
 
-    // Discovery: get_peers under the commit hash.
-    const res = try node.getPeers(sha20);
+    // Discovery: get_peers under the commit hash. The fetch path only
+    // needs a peer, not full iterative convergence: stop on values.
+    const res = try node.getPeers(sha20, true);
     defer node.freeResult(res);
     if (res.peers.len == 0) return error.NoPeers;
 
