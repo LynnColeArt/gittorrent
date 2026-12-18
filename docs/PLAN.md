@@ -248,8 +248,20 @@ mapped to a disposition. Items land in the milestone that fits them.
   Landed: descriptor codec, wire messages (`push`/`pushAck`/`pushed`,
   chunked `pack` reversal), `publish.Seeder` + daemon attachment,
   45-test suite including the adoption dialogue over a real wire with
-  real git repos. Open: slice 2 — `git push gittorrent://` through
-  git-remote-gittorrent + e2e section 11.
+  real git repos.
+- **Hubnot T2 slice 2 — the pusher side (landed 2026-12-18)**:
+  `git push gittorrent://<key>/<repo>` works end to end — v1 helper
+  push dialog with helper-side stdio on raw fds, one batch = one
+  publication, multi-want pack streamed from disk, seeder discovery
+  by get_peers with per-candidate fall-through, pusher sequence in
+  `<seed>.seqs` claimed per batch and recorded only on adoption, and
+  per-ref status back to git. e2e section 11: the served repo's ref
+  moves to the pushed commit, the non-fast-forward push is refused
+  with the reason in git's own output, the unexported repo accepts no
+  push, an unconfigured pusher refuses with
+  "no pusher key configured (GT_PUSHER_KEY_FILE)". Status-report
+  framing learned the hard way: each status line carries no newline;
+  the report ends with TWO (line end + empty terminator line).
 
 ## Testing doctrine
 

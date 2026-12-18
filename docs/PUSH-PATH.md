@@ -1,13 +1,13 @@
 # The write path: publications (T2)
 
-Status: design 2026-12-18; **slice 1 (seeder side) landed the same
-day** — the signed descriptor, the four-message protocol, gate 1-5
-adoption, and every slice-1 acceptance below are implemented and
-test-enforced (`src/publish.zig`, wire transport, `git push-keys`
-banner). Slice 2 (the remote-helper `git push` client + e2e section
-11) remains open. T2(b) of docs/HUBNOT-INTEGRATION.md — the "own
-design document" that proposal asked for, the T1 evidence now
-existing.
+Status: design 2026-12-18; **both slices landed the same day** — the
+signed descriptor, the four-message protocol, gate 1-5 adoption
+(slice 1), and the remote-helper `git push` client with e2e section
+11 (slice 2) are implemented and test-enforced (`src/publish.zig`,
+`src/helper.zig` push dialog, wire transport, `GT_PUSH_KEYS` /
+`GT_PUSHER_KEY_FILE`, `gt pusher-key`). T2(b) of
+docs/HUBNOT-INTEGRATION.md — the "own design document" that proposal
+asked for, the T1 evidence now existing.
 
 ## The problem
 
@@ -171,12 +171,23 @@ Slice 1 (seeder side, this design's first commit) — each test-enforced:
 - The index-pack clean-failure property carries over: a broken stream
   never leaves a partial object store behind git's back.
 
-Slice 2 (client side, follow-up commit — open until landed):
+Slice 2 (client side) — landed, in the same commit as this note:
 
-- `git push gittorrent://<key>/<repo>` through git-remote-gittorrent
-  (v1 helper push dialog: multi-want pack via pack-objects --revs,
-  seeder discovery by get_peers under the current advertised shas,
-  per-ref ok/error report), with e2e section 11 exercising it end to
-  end against a real daemon — including the privacy and non-FF
-  negatives.
+- `git push gittorrent://<key>/<repo>` runs through
+  git-remote-gittorrent: the v1 push dialog (`list for-push`, one
+  batch per publication, per-ref ok/error report), a multi-want pack
+  via `pack-objects --revs` streamed from disk, seeder discovery by
+  get_peers under the current advertised shas with per-candidate
+  fall-through — and e2e section 11 exercises it end to end against
+  a real daemon: the push lands (the served repo's ref moves to the
+  pushed commit), the non-fast-forward push is refused with
+  "non-fast-forward" in git's own output, the unexported repo
+  accepts no push, and an unconfigured pusher reports
+  "no pusher key configured (GT_PUSHER_KEY_FILE)".
+- Protocol notes carried with scars: helper stdio is raw fd IO (the
+  threaded dispatcher parked a protocol write under real git), and
+  the status report ends with TWO newlines — the second is the empty
+  line that terminates the report; without it git's reader hits EOF
+  and fails the whole push ("failed to push some refs") even when
+  every ref reported ok.
 - Magnet flows unchanged (verified again by the existing suite).

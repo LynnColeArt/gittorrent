@@ -215,8 +215,12 @@ GT_ROOT="$HOME/repos" gittorrentd
 GT_BOOTSTRAP="127.0.0.1:<dht-port>" git clone gittorrent://<user-key> <repo>
 # publications (T2, the write path): allowlisted actors may push
 # ref updates to exported repos; the daemon verifies, fast-forwards,
-# and adopts atomically (docs/PUSH-PATH.md; `git push` integration open)
+# and adopts atomically (docs/PUSH-PATH.md)
 GT_PUSH_KEYS="<actor-pubkey-64hex>" GT_ROOT="$HOME/repos" gittorrentd
+# the pusher signs publications with its own seed file and pushes
+# through plain git:
+GT_PUSHER_KEY_FILE="$HOME/repos/pusher.seed" \
+  git -C my-repo push "gittorrent://$GT_ACTOR_ROOT" main:refs/heads/main
 ```
 
 Privacy is opt-in by construction: a repository without the export marker is
@@ -225,9 +229,9 @@ never announced, and a clone of it fails — enforced by the e2e suite.
 ## Status & limits
 
 Experimental protocol, not a stable or hardened multi-tenant system.
-Fetch is complete; the write path exists as peer publications a seeder
-adopts under a key allowlist (docs/PUSH-PATH.md) with the
-`git push gittorrent://` helper integration as the remaining piece.
+Fetch is complete and the write path works end to end: peer
+publications a seeder adopts under a key allowlist, pushed through
+plain `git push gittorrent://…` (docs/PUSH-PATH.md).
 Visibility research for listed / unlisted / private repositories — capability
 keys, sealed payloads, recipient keyrings — is designed in
 [docs/TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md).

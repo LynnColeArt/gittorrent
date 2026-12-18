@@ -16,5 +16,5 @@ pub fn main(init: std.process.Init) !void {
     };
     const raw_bootstrap: []const u8 = if (init.environ_map.get("GT_BOOTSTRAP")) |v| v else "";
     const git_dir_env: []const u8 = if (init.environ_map.get("GIT_DIR")) |v| v else "";
-    try helper.runHelperMain(init.gpa, io, url, raw_bootstrap, git_dir_env);
+    try helper.runHelperMain(init.gpa, io, url, raw_bootstrap, git_dir_env, init.environ_map);
 }

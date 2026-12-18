@@ -39,6 +39,10 @@ const usage_text =
     \\                  hubnot profile root is derivable from the actor's
     \\                  public key alone
     \\                  gt actor root <actor-public-key 64 hex>
+    \\  pusher-key      print the ed25519 public key of a pusher seed:
+    \\                  the helper signs publications with the same
+    \\                  seed file (GT_PUSHER_KEY_FILE)
+    \\                  gt pusher-key <seed-file 32 raw bytes>
     \\
     \\Magnet clones bootstrap via GT_BOOTSTRAP (or --via). A magnet with
     \\x.gt.u=<publisher key> is cross-verified against that publisher's
@@ -378,6 +382,45 @@ fn hex_encode40(out: *[40]u8, bytes: *const [20]u8) void {
     }
 }
 
+fn hex_encode64(out: *[64]u8, bytes: *const [32]u8) void {
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        out[2 * i] = digits[bytes[i] >> 4];
+        out[2 * i + 1] = digits[bytes[i] & 0x0f];
+    }
+}
+
+/// `gt pusher-key <32-byte-seed-file>` — prints the ed25519 public key
+/// (64 hex) that a seeding daemon allowlists via GT_PUSH_KEYS; the
+/// same seed file is what git-remote-gittorrent signs publications
+/// with at push time (GT_PUSHER_KEY_FILE).
+fn pusherMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const io = init.io;
+    const stdout = std.Io.File.stdout();
+
+    const path = args.next() orelse failUsage(io, "usage: gt pusher-key <seed-file 32 raw bytes>");
+    const fs = Io.Dir.cwd();
+    const seed_file = fs.openFile(io, path, .{ .mode = .read_only }) catch {
+        return failUsage(io, "pusher seed file unreadable");
+    };
+    defer seed_file.close(io);
+    var rbuf: [64]u8 = undefined;
+    var reader = seed_file.reader(io, &rbuf);
+    var seed: [32]u8 = undefined;
+    reader.interface.readSliceAll(&seed) catch {
+        return failUsage(io, "pusher seed file truncated");
+    };
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) catch {
+        return failUsage(io, "pusher seed unusable for ed25519");
+    };
+    var pk = kp.public_key.toBytes();
+    var hex_out: [64]u8 = undefined;
+    hex_encode64(&hex_out, &pk);
+    emit(io, stdout, &hex_out);
+    emit(io, stdout, "\n");
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -410,6 +453,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "actor")) {
         return actorMain(init, &args);
+    }
+    if (std.mem.eql(u8, cmd, "pusher-key")) {
+        return pusherMain(init, &args);
     }
 
     if (std.mem.eql(u8, cmd, "daemon") or std.mem.eql(u8, cmd, "fetch")) {

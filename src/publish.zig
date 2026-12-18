@@ -32,7 +32,7 @@ pub const version = 1;
 pub const max_updates: usize = 64;
 pub const descriptor_max: usize = 4 * 1024;
 
-const sig_scratch_len = descriptor_max + 64;
+pub const sig_scratch_len = descriptor_max + 64;
 
 pub const Error = error{ OutOfMemory, BadDescriptor, BadSignature } || wire.ConnError;
 
@@ -680,6 +680,84 @@ pub fn requestPush(
     try conn.sendGittorrent(ar, try wire.packEndPayload(ar, .{
         .sha1_hex = sha_hex,
         .size = pack.len,
+    }));
+    _ = arena.reset(.retain_capacity);
+
+    // Verdict: the seeder runs its gates after the terminator; for
+    // large packs with real git work this legitimately takes a while.
+    while (true) {
+        const frame = try conn.readFrame(ar, cfg.first_reply_timeout_ms);
+        const f = frame orelse continue;
+        if (f.msg_id != wire.ext_msg_id) continue;
+        if (f.payload.len == 0) continue;
+        if (f.payload[0] != conn.our_gittorrent_id) continue;
+        const dict = bencode.decode(ar, f.payload[1..]) catch return error.Io;
+        const env = dictGet(dict, "gittorrent") orelse return error.Io;
+        const verdict = dictGet(env, "pushed") orelse continue;
+        if (verdict != .dict) return error.Io;
+        const ok_val = intOf(verdict, "ok") orelse return error.Io;
+        if (ok_val == 1) return .adopted;
+        const rejected_why = strOf(verdict, "why") orelse "rejected";
+        return .{ .rejected = try ar.dupe(u8, rejected_why) };
+    }
+}
+
+/// The pusher role over a packfile on disk — the shape `git push`
+/// needs: identical dialogue to `requestPush`, with the pack streamed
+/// from `pack_file` by positional reads (bounded chunks, incremental
+/// sha1 feeding the terminator; the whole pack never enters memory).
+pub fn requestPushFromFile(
+    io: Io,
+    conn: *wire.Conn,
+    arena: *std.heap.ArenaAllocator,
+    item: []const u8,
+    pack_file: Io.File,
+    pack_len: usize,
+) Error!PushOutcome {
+    const cfg = conn.cfg;
+    const ar = arena.allocator();
+
+    try conn.sendGittorrent(ar, try wire.pushEnvelope(ar, item));
+
+    // Ack: gate-1 verdict, fast by design (no pack build involved).
+    while (true) {
+        const frame = try conn.readFrame(ar, cfg.msg_timeout_ms);
+        const f = frame orelse continue;
+        if (f.msg_id != wire.ext_msg_id) continue;
+        if (f.payload.len == 0) continue;
+        if (f.payload[0] != conn.our_gittorrent_id) continue;
+        const dict = bencode.decode(ar, f.payload[1..]) catch return error.Io;
+        const env = dictGet(dict, "gittorrent") orelse return error.Io;
+        const ack = dictGet(env, "pushAck") orelse continue;
+        if (ack != .dict) return error.Io;
+        const ok_val = intOf(ack, "ok") orelse return error.Io;
+        if (ok_val == 0) {
+            const refused_why = strOf(ack, "why") orelse "refused";
+            return .{ .refused = try ar.dupe(u8, refused_why) };
+        }
+        break;
+    }
+
+    // Stream the pack chunk-by-chunk from disk, hashing as we go.
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    var rbuf: [16 * 1024]u8 = undefined;
+    var off: usize = 0;
+    while (off < pack_len) {
+        const want = @min(rbuf.len, pack_len - off);
+        const got = pack_file.readPositionalAll(io, rbuf[0..want], off) catch return error.Io;
+        if (got == 0) return error.Io;
+        try conn.sendGittorrent(ar, try wire.packChunkPayload(ar, rbuf[0..got]));
+        hasher.update(rbuf[0..got]);
+        off += got;
+        _ = arena.reset(.retain_capacity);
+    }
+    var digest: [20]u8 = undefined;
+    hasher.final(&digest);
+    var sha_hex: [wire.hex_len]u8 = undefined;
+    wire.hexEncode(&sha_hex, &digest);
+    try conn.sendGittorrent(ar, try wire.packEndPayload(ar, .{
+        .sha1_hex = sha_hex,
+        .size = pack_len,
     }));
     _ = arena.reset(.retain_capacity);
 

@@ -30,12 +30,26 @@ const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
 const bencode = @import("bencode.zig");
 const profile_mod = @import("profile.zig");
+const publish_mod = @import("publish.zig");
+const bep44 = @import("bep44.zig");
 const hex = @import("hex.zig");
 const packdriver = @import("packdriver.zig");
 
 const FsError = std.Io.Dir.CreateDirPathError || std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.Writer.Error;
-
 const hex_len = 40;
+
+/// The profile-URL payload: a BEP 44 root key plus a repo name.
+pub const UrlProfile = struct { root_hex: [hex_len]u8, repo: []const u8 };
+
+/// One `push <src>:<dst>` line of a v1 push batch, as git sent it.
+const PushLine = struct {
+    /// Local ref name git resolved for us ("" = a deletion request).
+    src: []const u8,
+    /// Remote ref name to update.
+    dst: []const u8,
+    /// `+`-prefixed line: a forced update is requested. Refused.
+    force: bool = false,
+};
 
 pub const HelperError = dht_mod.RpcError || packdriver.DriverError || error{
     BadUrl,
@@ -65,7 +79,7 @@ pub fn parseBootstrap(alloc: std.mem.Allocator, raw: []const u8) HelperError![]d
 
 const UrlKind = union(enum) {
     /// BEP 44 profile: root item key hex -> repo.
-    profile: struct { root_hex: [hex_len]u8, repo: []const u8 },
+    profile: UrlProfile,
     /// Plain git:// passthrough for ref discovery.
     git: []const u8,
 };
@@ -210,12 +224,23 @@ fn fetchSha(
 // ---------------------------------------------------------------------------
 
 /// Runs the helper protocol over our own stdio. `argv` is the url the
-/// user cloned (the remote name is irrelevant here).
-pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstrap_raw: []const u8, git_dir_env: []const u8) anyerror!void {
+/// user cloned (the remote name is irrelevant here). The push path
+/// (T2 slice 2, docs/PUSH-PATH.md) needs `GT_PUSHER_KEY_FILE` — the
+/// raw 32-byte ed25519 seed the publications are signed with — and
+/// keeps its monotonic sequence in `<that file>.seqs`.
+pub fn runHelperMain(
+    alloc: std.mem.Allocator,
+    io: Io,
+    url: []const u8,
+    bootstrap_raw: []const u8,
+    git_dir_env: []const u8,
+    env_map: *const std.process.Environ.Map,
+) anyerror!void {
     const stdout = Io.File.stdout();
     const stdin = Io.File.stdin();
 
     const kind = try parseUrl(url);
+    const pusher_key_path: []const u8 = if (env_map.get("GT_PUSHER_KEY_FILE")) |v| v else "";
 
     // DHT node for the fetch path (created on demand).
     var node: ?*dht_mod.Dht = null;
@@ -228,37 +253,88 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    var in_buf: [4096]u8 = undefined;
-    var reader = stdin.reader(io, &in_buf);
+    // Push batch under collection (v1 push dialog: `push <src>:<dst>`
+    // lines, terminated by a blank line; status comes after it).
+    var pending: std.ArrayList(PushLine) = .empty;
+    defer pending.deinit(alloc);
+
+    // Raw fd reads for the line protocol, matching the raw writes:
+    // the dispatcher's read path parked forever in the same dialog.
+    const stdin_fd = stdin.handle;
+    var backlog: std.ArrayList(u8) = .empty; // arena-owned with the lines
 
     while (true) {
-        const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => return,
-            else => return error.Io,
+        const line_raw = takeLineRaw(arena_state.allocator(), &backlog, stdin_fd) orelse {
+            std.debug.print("gt-helper: EOF, pending={d}\n", .{pending.items.len});
+            return;
         };
-        const trimmed = std.mem.trim(u8, line, " \r\n\t");
+        const trimmed = std.mem.trim(u8, line_raw, " \r\n\t");
         if (trimmed.len == 0) {
-            // git's batch delimiter. This is the v1 fetch ack point:
-            // exactly one reply, after EVERY fetch line in the batch
-            // has been served, so git's post-batch connectivity check
-            // sees all objects (per-line acks made `git fetch
-            // --atomic` check mid-batch and fail). A closed stdout
-            // (git already gave up on us) hangs up quietly instead of
-            // dying with a stack trace over already-delivered data.
+            // git's batch delimiter. With no push batch collected this
+            // is the v1 fetch ack: exactly one reply, after EVERY fetch
+            // line in the batch has been served, so git's post-batch
+            // connectivity check sees all objects (per-line acks made
+            // `git fetch --atomic` check mid-batch and fail). A closed
+            // stdout (git already gave up on us) hangs up quietly.
+            if (pending.items.len > 0) {
+                runPushBatch(
+                    alloc,
+                    io,
+                    stdout,
+                    &arena_state,
+                    &node,
+                    kind,
+                    bootstrap_raw,
+                    pending.items,
+                    git_dir_env,
+                    pusher_key_path,
+                ) catch |e| {
+                    const msg = std.fmt.allocPrint(arena_state.allocator(), "gt-helper: push batch failed: {any}\n", .{e}) catch "gt-helper: push batch failed\n";
+                    Io.File.writeStreamingAll(Io.File.stderr(), io, msg) catch {};
+                };
+                // The push dialog ends with the batch's status report:
+                // returning here closes our end so git's disconnect (a
+                // waitpid on us) cannot deadlock against a second read
+                // that git will not answer.
+                return;
+            }
             writeOut(stdout, io, "\n") catch return;
             return;
         }
         if (std.mem.eql(u8, trimmed, "capabilities")) {
-            writeOut(stdout, io, "fetch\n\n") catch return;
+            writeOut(stdout, io, "fetch\npush\n\n") catch return;
             continue;
         }
-        if (std.mem.eql(u8, trimmed, "list")) {
+        if (std.mem.startsWith(u8, trimmed, "list")) {
             const refs = try listRefs(alloc, io, &arena_state, kind, bootstrap_raw, &node);
             for (refs) |kv| {
                 const out_line = try std.fmt.allocPrint(arena_state.allocator(), "{s} {s}\n", .{ kv.val.str, kv.key });
                 writeOut(stdout, io, out_line) catch return;
             }
             writeOut(stdout, io, "\n") catch return;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "push ")) {
+            // v1 push dialog line: `push +<src>:<dst>` (empty src =
+            // deletion). Collected; validated and executed at batch end.
+            var body = trimmed["push ".len..];
+            var force = false;
+            if (body.len > 0 and body[0] == '+') {
+                force = true;
+                body = body[1..];
+            }
+            const colon = std.mem.indexOfScalar(u8, body, ':');
+            const item = PushLine{
+                .src = if (colon) |c| body[0..c] else body,
+                .dst = if (colon) |c| body[c + 1 ..] else "",
+                .force = force,
+            };
+            const arena = arena_state.allocator();
+            try pending.append(alloc, .{
+                .src = try arena.dupe(u8, item.src),
+                .dst = try arena.dupe(u8, item.dst),
+                .force = force,
+            });
             continue;
         }
         if (std.mem.startsWith(u8, trimmed, "fetch ")) {
@@ -270,25 +346,63 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
             // No reply here: the batch ack answers once, above.
             continue;
         }
-        // Upstream GitTorrent never built a write side, and there is
-        // none here (PLAN: Hubnot T2). git normally refuses much
-        // earlier — the capabilities line advertises no push — but a
-        // stray push line gets a real explanation, not dead silence.
-        if (std.mem.startsWith(u8, trimmed, "push")) {
-            Io.File.writeStreamingAll(
-                Io.File.stderr(),
-                io,
-                "gt-helper: gittorrent remotes are fetch-only; push is not implemented\n",
-            ) catch {};
-            continue;
-        }
         // Unknown commands (option, ...) are ignored; git does not
         // depend on acks for them in this dialect.
     }
 }
 
+/// Reads one `\n`-terminated line from the raw fd, keeping the
+/// delimiter (the buffered backlog carries bytes read ahead). Null =
+/// clean EOF with an empty tail.
+fn takeLineRaw(
+    alloc: std.mem.Allocator,
+    backlog: *std.ArrayList(u8),
+    fd: std.posix.fd_t,
+) ?[]const u8 {
+    while (std.mem.indexOfScalar(u8, backlog.items, '\n') == null) {
+        var chunk: [4096]u8 = undefined;
+        const n: usize = blk: {
+            while (true) {
+                const rc = std.posix.system.read(fd, &chunk, chunk.len);
+                const err = std.posix.errno(rc);
+                switch (err) {
+                    .SUCCESS => break :blk @intCast(rc),
+                    .INTR => continue,
+                    .AGAIN => continue, // no O_NONBLOCK here; defensive
+                    else => return null, // treat unexpected IO as EOF
+                }
+            }
+        };
+        if (n == 0) {
+            // EOF: flush whatever tail remains as a final line.
+            if (backlog.items.len == 0) return null;
+            const tail = alloc.dupe(u8, backlog.items) catch return null;
+            backlog.clearRetainingCapacity();
+            return tail;
+        }
+        backlog.appendSlice(alloc, chunk[0..n]) catch return null;
+    }
+    const end = std.mem.indexOfScalar(u8, backlog.items, '\n').? + 1;
+    const line = alloc.dupe(u8, backlog.items[0..end]) catch return null;
+    const rest_len = backlog.items.len - end;
+    std.mem.copyForwards(u8, backlog.items[0..rest_len], backlog.items[end..]);
+    backlog.shrinkRetainingCapacity(rest_len);
+    return line;
+}
+
+/// RAW fd writes, bypassing the threaded-Io dispatcher. The helper
+/// pipe is git's line protocol — bytes in, bytes out — and `git push`
+/// (rarely but reproducibly) left a dispatcher write parked forever
+/// instead of copying 70 bytes into a pipe git was actively reading.
+/// SIGPIPE is ignored at process start; a dead git surfaces as EPIPE.
 fn writeOut(file: Io.File, io: Io, data: []const u8) HelperError!void {
-    std.Io.File.writeStreamingAll(file, io, data) catch return error.Io;
+    _ = io;
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.posix.system.write(file.handle, data[off..].ptr, data.len - off);
+        if (std.posix.errno(rc) != .SUCCESS) return error.Io;
+        off += @intCast(rc);
+    }
 }
 
 /// `list`: resolves refs for the URL kind.
@@ -343,8 +457,318 @@ pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootst
         .rpc_poll_ms = 4,
     });
     try n.start();
+    // A UDP packet can vanish even on loopback: retry the bootstrap a
+    // bounded number of times. The node functions regardless (each RPC
+    // re-resolves), but a warm start keeps profile walks to one hop.
     if (bootstrap.len > 0) {
-        _ = try n.bootstrap(bootstrap);
+        var attempt: usize = 0;
+        while (attempt < 3) : (attempt += 1) {
+            const reached = try n.bootstrap(bootstrap);
+            if (reached > 0) break;
+        }
     }
     slot.* = n;
 }
+
+// ---------------------------------------------------------------------------
+// Push batch (v1 push dialog; T2 slice 2, docs/PUSH-PATH.md)
+// ---------------------------------------------------------------------------
+
+fn writePushStatus(file: Io.File, io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+    const line = std.fmt.allocPrint(arena, fmt, args) catch return;
+    writeOut(file, io, line) catch {};
+}
+
+/// Executes one collected burst of `push` lines (docs/PUSH-PATH.md).
+/// The whole batch is ONE publication: git's per-ref status lines are
+/// then all-ok or all-rejected, which mirrors the atomic transaction at
+/// the seeder. Seeder candidates come from the profile's advertised
+/// shas (get_peers under each); a seeder-level refusal or rejection
+/// falls through to the next candidate, and the last reason wins if
+/// every candidate declines.
+fn repoOf(kind: UrlKind) []const u8 {
+    return switch (kind) {
+        .git => "",
+        .profile => |p| p.repo,
+    };
+}
+
+fn runPushBatch(
+    alloc: std.mem.Allocator,
+    io: Io,
+    stdout: Io.File,
+    arena_state: *std.heap.ArenaAllocator,
+    node_slot: *?*dht_mod.Dht,
+    kind: UrlKind,
+    bootstrap_raw: []const u8,
+    pushes: []const PushLine,
+    git_dir_env_unused: []const u8,
+    pusher_key_path: []const u8,
+) !void {
+    _ = git_dir_env_unused;
+    const arena = arena_state.allocator();
+
+    // The pusher key is the batch's prerequisite: without it nothing
+    // can be signed, and an unconfigured push must say so loudly.
+    var pusher_seed: [32]u8 = undefined;
+    var have_pusher = false;
+    if (pusher_key_path.len > 0) {
+        if (Io.Dir.cwd().openFile(io, pusher_key_path, .{ .mode = .read_only })) |f| {
+            defer f.close(io);
+            var rbuf: [64]u8 = undefined;
+            var r = f.reader(io, &rbuf);
+            if (r.interface.take(32)) |got| {
+                if (got.len == 32) {
+                    @memcpy(&pusher_seed, got[0..32]);
+                    have_pusher = true;
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    if (!have_pusher or pushes.len == 0) {
+        for (pushes) |p| {
+            writePushStatus(stdout, io, arena, "error {s} no pusher key configured (GT_PUSHER_KEY_FILE)", .{p.dst});
+        }
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    }
+
+    // Resolve every local src and validate the batch locally, exactly
+    // one status line per push line, in order.
+    var updates: std.ArrayList(publish_mod.Update) = .empty;
+    var statuses: std.ArrayList(struct { dst: []const u8, ok: bool, why: []const u8 }) = .empty;
+    for (pushes) |p| {
+        if (p.force) {
+            try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "force pushes refused" });
+            continue;
+        }
+        if (p.dst.len == 0) {
+            try statuses.append(arena, .{ .dst = p.src, .ok = false, .why = "malformed push line" });
+            continue;
+        }
+        if (p.src.len == 0) {
+            try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "deletions not supported" });
+            continue;
+        }
+        const res = std.process.run(alloc, io, .{
+            .argv = &.{ "git", "rev-parse", "--verify", "--quiet", p.src },
+        }) catch {
+            try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "unresolvable source" });
+            continue;
+        };
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        if (res.term != .exited or res.term.exited != 0 or res.stdout.len < 40) {
+            try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "unresolvable source" });
+            continue;
+        }
+        var sha: [40]u8 = undefined;
+        @memcpy(&sha, res.stdout[0..40]);
+        switch (kind) {
+            // Push makes sense only against a profile URL (nothing to
+            // discover by under the git:// passthrough).
+            .git => try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "push needs a profile URL (gittorrent://<key>/<repo>)" }),
+            .profile => {
+                try updates.append(arena, .{ .refname = try arena.dupe(u8, p.dst), .sha_hex = sha });
+                try statuses.append(arena, .{ .dst = p.dst, .ok = true, .why = "" });
+            },
+        }
+    }
+    if (updates.items.len == 0) {
+        for (statuses.items) |*s| {
+            writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, s.why });
+        }
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    }
+
+    // Sequence: one monotonic timeline per pusher seed, persisted next
+    // to it, recorded only on adoption (an unpublished sequence burns
+    // nothing).
+    var pubkey: [32]u8 = undefined;
+    var seq_key: [20]u8 = undefined;
+    {
+        const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(pusher_seed) catch {
+            for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pusher key unusable", .{u.refname});
+            writeOut(stdout, io, "\n\n") catch {};
+            return;
+        };
+        pubkey = kp.public_key.toBytes();
+        bep44.itemKeyForBytes(&seq_key, &pubkey);
+    }
+    var state_path_buf: [512]u8 = undefined;
+    const state_path = std.fmt.bufPrint(&state_path_buf, "{s}.seqs", .{pusher_key_path}) catch {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pusher state path too long", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    };
+    var seq_store = profile_mod.SeqStore.init(alloc, io, state_path);
+    seq_store.load() catch {};
+    defer seq_store.map.deinit(alloc);
+    const seq = seq_store.claim(&seq_key);
+    defer seq_store.record(&seq_key, seq) catch {};
+
+    const value = publish_mod.encodeValue(arena, repoOf(kind), seq, updates.items) catch {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} descriptor encode failed", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    };
+    var scratch: [publish_mod.sig_scratch_len]u8 = undefined;
+    const signed = publish_mod.signDescriptor(arena, &pusher_seed, seq, value, &scratch) catch {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} descriptor sign failed", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    };
+
+    // Pack ALL the pushed objects into one packfile (multi-want revs).
+    // Run git exactly the way the fetch path does — plain cwd, GIT_DIR
+    // env honored — never `-C` into the GIT_DIR path itself.
+    const repo_dir: []const u8 = ".";
+    const fs = Io.Dir.cwd();
+    var rndn: [8]u8 = undefined;
+    io.random(&rndn);
+    var tag_buf: [16]u8 = undefined;
+    const hexd = "0123456789abcdef";
+    for (rndn, 0..) |b, i| {
+        tag_buf[i * 2] = hexd[b >> 4];
+        tag_buf[i * 2 + 1] = hexd[b & 0xf];
+    }
+    var pack_path_buf: [512]u8 = undefined;
+    const pack_path = std.fmt.bufPrint(&pack_path_buf, "{s}/gt-push-{s}.tmp", .{ repo_dir, tag_buf[0..16] }) catch {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack path too long", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    };
+    var want_arrays = try arena.alloc([40]u8, updates.items.len);
+    var pack_len: usize = 0;
+    {
+        for (updates.items, 0..) |*u, i| {
+            @memcpy(&want_arrays[i], &u.sha_hex);
+        }
+        const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch {
+            for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack staging failed", .{u.refname});
+            writeOut(stdout, io, "\n\n") catch {};
+            return;
+        };
+        defer f.close(io);
+        packdriver.packToFileMulti(io, repo_dir, want_arrays, f) catch {
+            fs.deleteFile(io, pack_path) catch {};
+            for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack build failed", .{u.refname});
+            writeOut(stdout, io, "\n\n") catch {};
+            return;
+        };
+    }
+    {
+        const st = fs.statFile(io, pack_path, .{}) catch {
+            fs.deleteFile(io, pack_path) catch {};
+            for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack staging failed", .{u.refname});
+            writeOut(stdout, io, "\n\n") catch {};
+            return;
+        };
+        pack_len = @intCast(st.size);
+        if (pack_len == 0) {
+            fs.deleteFile(io, pack_path) catch {};
+            for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack build failed", .{u.refname});
+            writeOut(stdout, io, "\n\n") catch {};
+            return;
+        }
+    }
+    defer fs.deleteFile(io, pack_path) catch {};
+
+    // Seeder discovery: the profile's advertised shas are where seeders
+    // announce. Probe a bounded set of shas, dedupe seeders, and try
+    // each; a seeder-level refusal or rejection falls through.
+    try ensureNode(alloc, io, node_slot, bootstrap_raw);
+    const node = node_slot.* orelse {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} no DHT node", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    };
+    const p: UrlProfile = switch (kind) {
+        .profile => |pp| pp,
+        .git => return,
+    };
+    const refs = resolveProfileRepo(node, arena, &p.root_hex, p.repo) catch {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} profile unreachable for repo", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    };
+
+    const Candidate = struct { addr: dht_mod.Addr, sha: [20]u8 };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var probe: usize = 0;
+    for (refs) |kv| {
+        if (probe >= 6 or candidates.items.len >= 8) break;
+        if (kv.val != .str or kv.val.str.len != hex_len) continue;
+        var sha20: [20]u8 = undefined;
+        hex.decodeBytes20(&sha20, kv.val.str[0..40]) catch continue;
+        const res = node.getPeers(sha20, true) catch continue;
+        defer node.freeResult(res);
+        for (res.peers) |peer| {
+            var dup = false;
+            for (candidates.items) |*c| {
+                if (std.mem.eql(u8, &c.addr.ip, &peer.addr.ip) and c.addr.port == peer.addr.port) dup = true;
+            }
+            if (dup) continue;
+            try candidates.append(arena, .{ .addr = peer.addr, .sha = sha20 });
+            if (candidates.items.len >= 8) break;
+        }
+        probe += 1;
+    }
+    if (candidates.items.len == 0) {
+        for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} no seeder reachable", .{u.refname});
+        writeOut(stdout, io, "\n\n") catch {};
+        return;
+    }
+
+    var last_why: []const u8 = "no seeder accepted";
+    var req_arena_state = try alloc.create(std.heap.ArenaAllocator);
+    req_arena_state.* = std.heap.ArenaAllocator.init(alloc);
+    defer {
+        req_arena_state.deinit();
+        alloc.destroy(req_arena_state);
+    }
+    for (candidates.items) |*c| {
+        var conn = wire.Conn.dial(alloc, io, .{
+            .first_reply_timeout_ms = 120_000,
+            .msg_timeout_ms = 30_000,
+        }, c.addr, c.sha) catch continue;
+        defer conn.close();
+        const pack_file = fs.openFile(io, pack_path, .{ .mode = .read_only }) catch continue;
+        defer pack_file.close(io);
+        const outcome = publish_mod.requestPushFromFile(io, &conn, req_arena_state, signed.item, pack_file, pack_len) catch continue;
+        switch (outcome) {
+            .adopted => {
+                for (statuses.items) |*s| {
+                    if (s.ok) {
+                        writePushStatus(stdout, io, arena, "ok {s}", .{s.dst});
+                    } else {
+                        writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, s.why });
+                    }
+                }
+                writeOut(stdout, io, "\n\n") catch {};
+                return;
+            },
+            .refused => |why| {
+                last_why = try arena.dupe(u8, why);
+                req_arena_state.deinit();
+                req_arena_state.* = std.heap.ArenaAllocator.init(alloc);
+            },
+            .rejected => |why| {
+                last_why = try arena.dupe(u8, why);
+                req_arena_state.deinit();
+                req_arena_state.* = std.heap.ArenaAllocator.init(alloc);
+            },
+        }
+    }
+    for (statuses.items) |*s| {
+        if (s.ok) {
+            writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, last_why });
+        } else {
+            writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, s.why });
+        }
+    }
+    writeOut(stdout, io, "\n\n") catch {};
+}
+
+

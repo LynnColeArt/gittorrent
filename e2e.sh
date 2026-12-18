@@ -3,6 +3,7 @@
 # real gittorrentd with the real git-remote-gittorrent in PATH.
 # Run via `zig build e2e` (the script depends on the install step).
 set -e
+[ -f /tmp/KEEP_E2E_ROOT ] && E2E_FAIL_DEBUG=1 && export E2E_FAIL_DEBUG
 cd "$(dirname "$0")"
 BIN="$PWD/zig-out/bin"
 ROOT="$(mktemp -d /tmp/gt-e2e-XXXXXX)"
@@ -61,12 +62,21 @@ git -C "$ROOT/src-repo" update-ref "$HN_PROPOSAL_REF" "$HN_PROPOSAL_SHA"
 # The actor key is externally owned (a Hubnot actor's raw 32-byte
 # ed25519 seed; the daemon refuses to mint one) — the e2e plays actor.
 head -c 32 /dev/urandom > "$ROOT/actor.seed"
+# The pusher key is likewise externally owned; the daemon's publication
+# allowlist (GT_PUSH_KEYS) names its public key.
+head -c 32 /dev/urandom > "$ROOT/pusher.seed"
+PUSHER_KEY=$("$BIN/gt" pusher-key "$ROOT/pusher.seed")
+case "$PUSHER_KEY" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+    *) echo "E2E FAIL: no pusher key derived"; exit 1 ;;
+esac
 
 # 2. the daemon
 GT_ROOT="$ROOT" \
 GT_STATE_FILE="$ROOT/seqs.txt" \
 GT_IDENTITY_FILE="$ROOT/identity.seed" \
 GT_ACTOR_KEY_FILE="$ROOT/actor.seed" \
+GT_PUSH_KEYS="$PUSHER_KEY" \
 GT_PACK_CACHE="$ROOT/packs" \
 "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
@@ -214,4 +224,42 @@ FAKE_ROOT=$(head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n')
 GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
     git clone "gittorrent://$FAKE_ROOT/src-repo" "$ROOT/dst-fake" > "$ROOT/clone-fake.log" 2>&1 \
     && { echo "E2E FAIL: a random root resolved the repo"; exit 1; }
+
+# 11. T2 slice 2: git push through the helper. The clone gains a new
+# commit and pushes it back through the DHT; the seeder adopts
+# atomically and the served repo's ref moves.
+(
+    git -C "$ROOT/dst" config user.email t@example.com
+    git -C "$ROOT/dst" config user.name "gt-e2e"
+    echo "pushed through the swarm" > "$ROOT/dst/pushed.txt"
+    git -C "$ROOT/dst" add pushed.txt
+    git -C "$ROOT/dst" commit -qm "pushed over gittorrent"
+) > /dev/null 2>&1
+PUSH_SHA=$(git -C "$ROOT/dst" rev-parse HEAD)
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_PUSHER_KEY_FILE="$ROOT/pusher.seed" PATH="$BIN:$PATH" \
+    git -C "$ROOT/dst" push "gittorrent://$USER_KEY/src-repo" \
+    "main:refs/heads/main" > "$ROOT/push.log" 2>&1 \
+    || { echo "E2E FAIL: push failed"; cat "$ROOT/push.log"; exit 1; }
+SRC_PUSHED=$(git -C "$ROOT/src-repo" rev-parse refs/heads/main)
+[ "$SRC_PUSHED" = "$PUSH_SHA" ] || { echo "E2E FAIL: served head did not move to the push"; exit 1; }
+# git consumes the helper's per-ref status itself; its own summary is
+# the visible record ("To <url>" + "<old>..<new> main -> main").
+grep -q "main -> main" "$ROOT/push.log" \
+    || { echo "E2E FAIL: no accepted-ref line in push output"; cat "$ROOT/push.log"; exit 1; }
+# Non-fast-forward: the pre-push head pushed back over it is refused,
+# and the served repo stays where the accepted push left it.
+git -C "$ROOT/dst" branch pushme "$DST_SHA"
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_PUSHER_KEY_FILE="$ROOT/pusher.seed" PATH="$BIN:$PATH" \
+    git -C "$ROOT/dst" push "gittorrent://$USER_KEY/src-repo" \
+    "pushme:refs/heads/main" > "$ROOT/push-ff.log" 2>&1 \
+    && { echo "E2E FAIL: a non-fast-forward push succeeded"; cat "$ROOT/push-ff.log"; exit 1; }
+grep -qi "fast-forward" "$ROOT/push-ff.log" \
+    || { echo "E2E FAIL: non-FF refusal unexplained"; cat "$ROOT/push-ff.log"; exit 1; }
+[ "$(git -C "$ROOT/src-repo" rev-parse refs/heads/main)" = "$PUSH_SHA" ] \
+    || { echo "E2E FAIL: refused push moved the served repo"; exit 1; }
+# The unexported repo accepts no push at all (the export gate).
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_PUSHER_KEY_FILE="$ROOT/pusher.seed" PATH="$BIN:$PATH" \
+    git -C "$ROOT/dst" push "gittorrent://$USER_KEY/private" \
+    "main:refs/heads/main" > "$ROOT/push-priv.log" 2>&1 \
+    && { echo "E2E FAIL: the unexported repo accepted a push"; exit 1; }
 echo "E2E OK"
