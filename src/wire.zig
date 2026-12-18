@@ -30,6 +30,7 @@ const posix = std.posix;
 const bencode = @import("bencode.zig");
 const dht = @import("dht.zig");
 const dht_mod = dht;
+const metainfo = @import("metainfo.zig");
 
 pub const id_len = dht.node_id_len;
 pub const hex_len = 2 * id_len;
@@ -987,6 +988,12 @@ const PieceBlock = struct {
     data: []const u8,
 };
 
+const PieceGrid = struct {
+    piece_len: usize,
+    total_len: usize,
+    n_pieces: usize,
+};
+
 fn appendPieceRequest(arena: std.mem.Allocator, out: *std.ArrayList(u8), r: PieceRequest) bencode.EncodeError!void {
     var payload: [12]u8 = undefined;
     std.mem.writeInt(u32, payload[0..4], @intCast(r.index), .big);
@@ -1049,20 +1056,38 @@ pub fn serveTorrentConn(
     source: TorrentSource,
 ) ConnError!void {
     const pack = source.packForInfohash(source.ctx, &self.rendezvous_infohash) orelse return;
-    // Keep the connection simple: one unchoke after the handshake (we
-    // are never choked ourselves; send unchoke proactively).
-    {
-        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(arena);
-        try appendUnchoke(arena, &out);
-        try self.writeAll(out.items);
-    }
 
     var arena_state = std.heap.ArenaAllocator.init(self.alloc);
     defer arena_state.deinit();
+
+    // Requests address bytes as (index, begin) pairs per BEP 3; resolve
+    // them against the metainfo's piece grid. The upstream comparison
+    // bench found this: a pack larger than one piece had every index
+    // served from its `begin` offset, because only single-piece packs
+    // ever ran through here before.
+    const grid: PieceGrid = blk: {
+        const info = bencode.decode(arena_state.allocator(), pack.info_bencoded) catch return error.ProtocolMalformed;
+        const len_field = dictGet(info, "length") orelse return error.ProtocolMalformed;
+        const plen_field = dictGet(info, "piece length") orelse return error.ProtocolMalformed;
+        if (len_field != .int or plen_field != .int) return error.ProtocolMalformed;
+        const piece_len: usize = @intCast(plen_field.int);
+        const total_len: usize = @intCast(len_field.int);
+        if (piece_len == 0 or total_len != pack.bytes.len) return error.ProtocolMalformed;
+        break :blk .{
+            .piece_len = piece_len,
+            .total_len = total_len,
+            .n_pieces = (total_len + piece_len - 1) / piece_len,
+        };
+    };
+
+    // Keep the connection simple: one unchoke after the handshake (we
+    // are never choked ourselves; send unchoke proactively).
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(arena_state.allocator());
+        try appendUnchoke(arena_state.allocator(), &out);
+        try self.writeAll(out.items);
+    }
 
     while (true) {
         const frame = self.readFrame(arena_state.allocator(), self.cfg.msg_timeout_ms) catch |err| switch (err) {
@@ -1074,17 +1099,22 @@ pub fn serveTorrentConn(
             ext_msg_id => {
                 if (f.payload.len == 0) continue;
                 if (f.payload[0] != self.their_gittorrent_id) continue;
-                _ = arena_state.reset(.retain_capacity);
-                const d = arena_state.allocator();
+                // Decode and answer in a private arena: resetting the
+                // frame arena here would free `f`'s payload while we are
+                // still decoding it (the benchmark's multi-piece pack
+                // test caught this as flaky decode failures / timeouts).
+                var case_arena = std.heap.ArenaAllocator.init(self.alloc);
+                defer case_arena.deinit();
+                const d = case_arena.allocator();
                 const dict = bencode.decode(d, f.payload[1..]) catch continue;
                 const env = dictGet(dict, "gittorrent") orelse continue;
                 if (dictGet(env, "requestMeta") != null) {
                     const meta_env = try gittorrentEnvelope(d, "torrentMeta", .{ .str = try d.dupe(u8, pack.info_bencoded) });
                     var payload: std.ArrayList(u8) = .empty;
-                    defer payload.deinit(arena_state.allocator());
-                    try payload.append(arena_state.allocator(), self.our_gittorrent_id);
+                    defer payload.deinit(d);
+                    try payload.append(d, self.our_gittorrent_id);
                     const bytes = try bencode.encode(d, meta_env, false);
-                    try payload.appendSlice(arena_state.allocator(), bytes);
+                    try payload.appendSlice(d, bytes);
                     try self.sendFrame(d, ext_msg_id, payload.items);
                 }
             },
@@ -1095,9 +1125,15 @@ pub fn serveTorrentConn(
                     .begin = std.mem.readInt(u32, f.payload[4..8], .big),
                     .length = std.mem.readInt(u32, f.payload[8..12], .big),
                 };
-                // Bounds per BEP 3; a hostile peer cannot make us read
-                // past the packfile.
-                if (req.begin + req.length > pack.bytes.len) return;
+                // Bounds per BEP 3: the (index, begin, length) triple
+                // must stay inside its own piece and inside the pack, so
+                // a hostile peer cannot make us serve cross-piece or
+                // out-of-range bytes.
+                if (req.index >= grid.n_pieces) return;
+                if (req.begin + req.length > grid.piece_len) return;
+                const start = req.index * grid.piece_len + req.begin;
+                const end = start + req.length;
+                if (end > grid.total_len) return;
                 var arena_state2 = std.heap.ArenaAllocator.init(self.alloc);
                 defer arena_state2.deinit();
                 var out: std.ArrayList(u8) = .empty;
@@ -1105,7 +1141,7 @@ pub fn serveTorrentConn(
                 try appendPieceBlock(arena_state2.allocator(), &out, .{
                     .index = req.index,
                     .begin = req.begin,
-                    .data = pack.bytes[req.begin .. req.begin + req.length],
+                    .data = pack.bytes[start..end],
                 });
                 try self.writeAll(out.items);
             },
@@ -1148,10 +1184,13 @@ pub fn torrentDownload(
         try conn.writeAll(out.items);
     }
 
-    var meta_bytes: ?[]u8 = null;
-    // Read until we have the metainfo (extension payloads); the unchoke
-    // from the seeder may arrive alongside it.
-    while (meta_bytes == null) {
+    var meta_keep: ?[]u8 = null;
+    // `bencode.decode` aliases its input, so the metainfo bytes must
+    // outlive every read of the parsed `info` (including the piece-hash
+    // strings used during download). Free at scope exit, never mid-way.
+    defer if (meta_keep) |m| alloc.free(m);
+
+    while (meta_keep == null) {
         const frame = try conn.readFrame(arena, timeout_ms);
         const f = frame orelse continue;
         switch (f.msg_id) {
@@ -1163,7 +1202,7 @@ pub fn torrentDownload(
                 const env = dictGet(dict, "gittorrent") orelse continue;
                 if (dictGet(env, "torrentMeta")) |tm| {
                     if (tm == .str) {
-                        meta_bytes = try alloc.dupe(u8, tm.str);
+                        meta_keep = try alloc.dupe(u8, tm.str);
                     }
                 }
             },
@@ -1171,8 +1210,10 @@ pub fn torrentDownload(
         }
     }
 
-    // Parse the metainfo: length, piece length, pieces.
-    const info = bencode.decode(arena, meta_bytes.?) catch return error.ProtocolMalformed;
+    // Parse the metainfo: length, piece length, pieces. `info` aliases
+    // `meta_keep` and stays valid for the rest of this function.
+    const meta_raw: []const u8 = meta_keep.?;
+    const info = bencode.decode(arena, meta_raw) catch return error.ProtocolMalformed;
     const length_field = dictGet(info, "length") orelse return error.ProtocolMalformed;
     const plen_field = dictGet(info, "piece length") orelse return error.ProtocolMalformed;
     const pieces_field = dictGet(info, "pieces") orelse return error.ProtocolMalformed;
@@ -1236,4 +1277,111 @@ pub fn torrentDownload(
         }
     }
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// Regression: the piece server must honor the requested index. Found when
+// benchmarking against upstream (a multi-piece pack made the seeder serve
+// piece 0 for every index; single-piece packs -- the only size the e2e
+// suite used -- masked the bug).
+// ---------------------------------------------------------------------------
+
+const TorrentTestSrc = struct {
+    bytes: []const u8,
+    info_bencoded: []const u8,
+};
+
+fn torrentTestPackFor(ctx: *anyopaque, infohash: *const [id_len]u8) ?TorrentPack {
+    const self: *TorrentTestSrc = @ptrCast(@alignCast(ctx));
+    var want: [id_len]u8 = undefined;
+    std.crypto.hash.Sha1.hash(self.info_bencoded, &want, .{});
+    if (!std.mem.eql(u8, infohash, &want)) return null;
+    return .{ .bytes = self.bytes, .info_bencoded = self.info_bencoded };
+}
+
+fn acceptServeTorrent(
+    io: Io,
+    alloc: std.mem.Allocator,
+    server: *net.Server,
+    infohash: [id_len]u8,
+    src: *TorrentTestSrc,
+    result: *?ConnError,
+) void {
+    const stream = server.accept(io) catch return;
+    var conn = Conn.acceptInto(alloc, io, .{ .msg_timeout_ms = 5_000 }, stream, infohash) catch |e| {
+        result.* = e;
+        stream.close(io);
+        return;
+    };
+    defer conn.close();
+    serveTorrentConn(&conn, .{ .ctx = src, .packForInfohash = torrentTestPackFor }) catch |e| {
+        result.* = e;
+    };
+}
+
+test "pack torrent: every requested piece is served from its own index" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    // Four-piece pack (the last piece one byte) whose content makes every
+    // piece unique, so a wrong slice cannot pass piece sha1 verification.
+    const n_bytes = pack_piece_len * 3 + 1;
+    const pack = try alloc.alloc(u8, n_bytes);
+    defer alloc.free(pack);
+    for (pack, 0..) |*b, off| {
+        const piece = off / pack_piece_len;
+        const pos = off % pack_piece_len;
+        b.* = @intCast((piece * 131 + pos * 29 + 7) % 256);
+    }
+
+    var meta = try metainfo.build(alloc, "test.pack", pack, pack_piece_len);
+    defer meta.free(alloc);
+    try testing.expect(meta.pieceCount() >= 2);
+
+    // The metainfo and the served envelope must both round-trip through
+    // bencode on their own; a wire failure then points at the transport
+    // rather than the payload.
+    {
+        var a = std.heap.ArenaAllocator.init(alloc);
+        defer a.deinit();
+        const back = try bencode.decode(a.allocator(), meta.info_bencoded);
+        if (dictGet(back, "length") == null) return error.TestUnexpectedResult;
+        if (dictGet(back, "piece length") == null) return error.TestUnexpectedResult;
+        const pieces = dictGet(back, "pieces") orelse return error.TestUnexpectedResult;
+        if (pieces != .str) return error.TestUnexpectedResult;
+
+        const env = try gittorrentEnvelope(a.allocator(), "torrentMeta", .{ .str = try a.allocator().dupe(u8, meta.info_bencoded) });
+        const bytes = try bencode.encode(a.allocator(), env, false);
+        const back2 = try bencode.decode(a.allocator(), bytes);
+        const env2 = dictGet(back2, "gittorrent") orelse return error.TestUnexpectedResult;
+        const tm = dictGet(env2, "torrentMeta") orelse return error.TestUnexpectedResult;
+        try testing.expect(tm == .str);
+        try testing.expectEqualSlices(u8, meta.info_bencoded, tm.str);
+    }
+
+    var src = TorrentTestSrc{ .bytes = pack, .info_bencoded = meta.info_bencoded };
+    const pack_ih = meta.infohash;
+
+    var addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var server = try net.IpAddress.listen(&addr, io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port: u16 = switch (server.socket.address) {
+        .ip4 => |ip4| ip4.port,
+        .ip6 => return error.AddressFamilyUnsupported,
+    };
+
+    var serve_result: ?ConnError = null;
+    const server_thread = try std.Thread.spawn(.{}, acceptServeTorrent, .{ io, alloc, &server, pack_ih, &src, &serve_result });
+
+    const received = torrentDownload(alloc, io, .{ .ip = .{ 127, 0, 0, 1 }, .port = port }, &pack_ih, 5_000) catch |e| {
+        server_thread.join();
+        return e;
+    };
+    defer alloc.free(received);
+    server_thread.join();
+    if (serve_result) |e| {
+        if (e != error.Closed) return e;
+    }
+
+    try testing.expectEqualSlices(u8, pack, received);
 }
