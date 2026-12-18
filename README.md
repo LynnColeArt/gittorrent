@@ -218,6 +218,7 @@ keys, sealed payloads, recipient keyrings — is designed in
 [HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md) — feasibility research ·
 [TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md) — the universe of projects ·
 [MAGNETS.md](docs/MAGNETS.md) — magnet distribution (latest + release) ·
+[PROJECT-IDENTITY.md](docs/PROJECT-IDENTITY.md) — signed project descriptors ·
 [BENCHMARKS.md](docs/BENCHMARKS.md) — baselines · [BENCHMARKS-UPSTREAM.md](docs/BENCHMARKS-UPSTREAM.md) — vs the original · [e2e.sh](e2e.sh) — the acceptance harness.
 
 ## License

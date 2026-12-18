@@ -118,4 +118,21 @@ REL_SHA=$(git -C "$ROOT/src-repo" rev-parse refs/tags/v0.1)
 MG_SHA=$(git -C "$ROOT/mg-release" rev-parse refs/tags/v0.1)
 [ "$REL_SHA" = "$MG_SHA" ] || { echo "E2E FAIL: release magnet tag mismatch"; exit 1; }
 grep -q "peer-to-peer git works" "$ROOT/mg-release/hello.txt" || { echo "E2E FAIL: release magnet content mismatch"; exit 1; }
+
+# 8. project identity: a signed descriptor bound to the daemon's own
+# identity files (shared seq store) resolves cross-process, and show
+# verifies what the magnet implied.
+PACK_IH=$(printf '%s' "$MAGNET" | sed -n 's/.*urn:btih:\([0-9a-f]*\).*/\1/p')
+PROJECT_KEY=$(GT_IDENTITY_FILE="$ROOT/identity.seed" GT_STATE_FILE="$ROOT/seqs.txt" \
+    GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" project publish stickman "$DST_SHA" \
+    --pack "refs/heads/main=$PACK_IH" 2> "$ROOT/project-pub.err" | head -1)
+case "$PROJECT_KEY" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+    *) echo "E2E FAIL: project publish produced no key (got: $PROJECT_KEY)"; exit 1 ;;
+esac
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" project show "$PROJECT_KEY" > "$ROOT/project.show" 2>&1 \
+    || { echo "E2E FAIL: project show failed"; exit 1; }
+grep -q "name: stickman" "$ROOT/project.show" || { echo "E2E FAIL: project name"; exit 1; }
+grep -q "head: $DST_SHA" "$ROOT/project.show" || { echo "E2E FAIL: project head"; exit 1; }
+grep -q "pack: refs/heads/main = $PACK_IH" "$ROOT/project.show" || { echo "E2E FAIL: project pack binding"; exit 1; }
 echo "E2E OK"

@@ -146,6 +146,39 @@ pub const Identity = struct {
         var scratch_buf: [value_max + 32]u8 = undefined;
         return signSeqValue(&kp, seq, v, &scratch_buf);
     }
+
+    // Purpose-named mutable items: same construction family as shard
+    // keys (HKDF over the master seed) but derived from a different
+    // salt, so purpose namespaces cannot collide with profile shards.
+    // Used for e.g. the Hubnot project descriptor.
+
+    pub fn purposeKeyPair(self: *const Identity, purpose: []const u8) Ed25519.KeyPair {
+        const prk = Hkdf.extract("hubnot-purpose-keys-v1", &self.master_seed);
+        var out: [secret_seed_len]u8 = undefined;
+        Hkdf.expand(&out, purpose, prk);
+        return Ed25519.KeyPair.generateDeterministic(out) catch unreachable;
+    }
+
+    /// The BEP 44 lookup key for a purpose item: sha1(derived pubkey).
+    pub fn purposeItemKey(self: *const Identity, purpose: []const u8) [20]u8 {
+        const kp = self.purposeKeyPair(purpose);
+        const pk_bytes = kp.public_key.toBytes();
+        var key: [20]u8 = undefined;
+        itemKeyForBytes(&key, &pk_bytes);
+        return key;
+    }
+
+    /// The purpose item's 32-byte public key for transport (`k`).
+    pub fn purposePubBytes(self: *const Identity, purpose: []const u8) [pubkey_len]u8 {
+        const kp = self.purposeKeyPair(purpose);
+        return kp.public_key.toBytes();
+    }
+
+    pub fn signPurpose(self: *const Identity, purpose: []const u8, seq: u64, v: []const u8) AuthError![sig_len]u8 {
+        const kp = self.purposeKeyPair(purpose);
+        var scratch_buf: [value_max + 32]u8 = undefined;
+        return signSeqValue(&kp, seq, v, &scratch_buf);
+    }
 };
 
 // ---------------------------------------------------------------------------

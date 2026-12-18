@@ -6,8 +6,14 @@
 //! for the milestone plan.
 
 const std = @import("std");
+const Io = std.Io;
 const bencode = @import("bencode.zig");
 const magnet = @import("magnet.zig");
+const project_mod = @import("project.zig");
+const profile_mod = @import("profile.zig");
+const helper = @import("helper.zig");
+const bep44 = @import("bep44.zig");
+const dht_mod = @import("dht.zig");
 
 pub const version = "0.1.0";
 
@@ -25,6 +31,10 @@ const usage_text =
     \\                  gt magnet release <user-key> <repo> <tag> [--via host:port]
     \\  magnet-clone    clone a pack torrent by magnet
     \\                  gt magnet-clone <magnet> <target-dir>
+    \\  project         signed project descriptors (self-identifying
+    \\                  projects; ordinary trackers stay ignorant)
+    \\                  gt project publish <name> <head-sha> [--pack ref=xt]... [--vis v]
+    \\                  gt project show <project-key> [--via host:port]
     \\
     \\Magnet clones bootstrap via GT_BOOTSTRAP (or --via). A magnet with
     \\x.gt.u=<publisher key> is cross-verified against that publisher's
@@ -145,7 +155,150 @@ fn magnetMain(init: std.process.Init, cmd: []const u8, args: *std.process.Args.I
     emit(io, stderr, msg);
 }
 
-fn failUsage(io: std.Io, message: []const u8) error{UsageFailed} {
+
+/// `gt project publish|show` -- signed project descriptors under a
+/// purpose-derived BEP 44 item (see src/project.zig). Publishing uses
+/// the same identity/seq files as gittorrentd so sequences stay
+/// monotonic across processes; ordinary trackers never see any of it,
+/// while anyone with the DHT can verify.
+fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const io = init.io;
+    const stdout = std.Io.File.stdout();
+    const stderr = std.Io.File.stderr();
+    const alloc = init.gpa;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var positionals: std.ArrayList([]const u8) = .empty;
+    var via: ?[]const u8 = null;
+    var vis_arg: []const u8 = "public";
+    var packs: std.ArrayList(project_mod.PackRef) = .empty;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--via")) {
+            via = args.next() orelse return failUsage(io, "--via needs a host:port");
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--vis")) {
+            vis_arg = args.next() orelse return failUsage(io, "--vis needs public|unlisted|private");
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--pack")) {
+            const spec = args.next() orelse return failUsage(io, "--pack needs <ref>=<40-hex-infohash>");
+            const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return failUsage(io, "--pack needs <ref>=<40-hex-infohash>");
+            if (spec.len - eq - 1 != 40) return failUsage(io, "--pack infohash must be 40 hex characters");
+            const refname = try arena.dupe(u8, spec[0..eq]);
+            var ih: [40]u8 = undefined;
+            @memcpy(&ih, spec[eq + 1 ..][0..40]);
+            try packs.append(arena, .{ .refname = refname, .infohash_hex = ih });
+            continue;
+        }
+        positionals.append(arena, arg) catch return error.OutOfMemory;
+    }
+    const bootstrap_raw: []const u8 = via orelse (if (init.environ_map.get("GT_BOOTSTRAP")) |v| v else "");
+    if (bootstrap_raw.len == 0) {
+        return failUsage(io, "no bootstrap: pass --via host:port or set GT_BOOTSTRAP");
+    }
+
+    const map = init.environ_map;
+    const identity_path: []const u8 = map.get("GT_IDENTITY_FILE") orelse ".gt-identity";
+    const state_path: []const u8 = map.get("GT_STATE_FILE") orelse ".gt-seqs.txt";
+
+    if (std.mem.eql(u8, positionals.items[0], "publish")) {
+        if (positionals.items.len != 3) {
+            return failUsage(io, "usage: gt project publish <name> <head-sha>");
+        }
+        const name = positionals.items[1];
+        const head_arg = positionals.items[2];
+        if (head_arg.len != 40) return failUsage(io, "head-sha must be 40 hex characters");
+        for (head_arg) |c| {
+            if (!std.ascii.isHex(c)) return failUsage(io, "head-sha must be 40 hex characters");
+        }
+        var head: [40]u8 = head_arg[0..40].*;
+
+        // The identity seed must exist: a silent fresh seed would fork
+        // the project identity. gittorrentd creates it on first run.
+        const fs = Io.Dir.cwd();
+        const seed_file = fs.openFile(io, identity_path, .{ .mode = .read_only }) catch {
+            return failUsage(io, "no identity: run gittorrentd first (GT_IDENTITY_FILE missing)");
+        };
+        var seed: [32]u8 = undefined;
+        {
+            var rbuf: [64]u8 = undefined;
+            var reader = seed_file.reader(io, &rbuf);
+            // readSliceAll errors (EndOfStream) on a truncated seed
+            // file, which covers the length check.
+            reader.interface.readSliceAll(&seed) catch {
+                return failUsage(io, "identity file unreadable or truncated");
+            };
+            seed_file.close(io);
+        }
+        const identity = bep44.Identity{ .master_seed = seed };
+
+        var store = profile_mod.SeqStore.init(alloc, io, state_path);
+        store.load() catch {};
+        defer store.map.deinit(alloc);
+
+        var slot: ?*dht_mod.Dht = null;
+        defer if (slot) |n| {
+            n.stop();
+            n.deinit();
+            alloc.destroy(n);
+        };
+        helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
+        const vis = project_mod.Visibility.parse(vis_arg) orelse return failUsage(io, "--vis must be public|unlisted|private");
+        const res = project_mod.publish(&identity, &store, slot.?, name, &head, packs.items, vis, alloc) catch |e| {
+            var b2: [96]u8 = undefined;
+            const m2 = std.fmt.bufPrint(&b2, "gt: project publish failed: {any}\n", .{e}) catch "gt: project publish failed\n";
+            emit(io, stderr, m2);
+            std.process.exit(1);
+        };
+        // stdout: exactly one line -- the project key.
+        emit(io, stdout, res.project_hex[0..]);
+        emit(io, stdout, "\n");
+        var buf: [80]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "gt: project published seq={d}\n", .{res.seq}) catch "";
+        emit(io, stderr, msg);
+        return;
+    }
+
+    if (std.mem.eql(u8, positionals.items[0], "show")) {
+        if (positionals.items.len != 2) {
+            return failUsage(io, "usage: gt project show <project-key>");
+        }
+        const key_arg = positionals.items[1];
+        if (key_arg.len != 40) return failUsage(io, "project key must be 40 hex characters");
+        var slot: ?*dht_mod.Dht = null;
+        defer if (slot) |n| {
+            n.stop();
+            n.deinit();
+            alloc.destroy(n);
+        };
+        helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
+        const desc = project_mod.fetch(slot.?, arena, key_arg[0..40]) catch |e| {
+            var b2: [96]u8 = undefined;
+            const m2 = std.fmt.bufPrint(&b2, "gt: project show failed: {any}\n", .{e}) catch "gt: project show failed\n";
+            emit(io, stderr, m2);
+            std.process.exit(1);
+        };
+        var buf: [160]u8 = undefined;
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(arena);
+        try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "name: {s}\n", .{desc.name}));
+        try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "visibility: {s}\n", .{desc.vis.str()}));
+        try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "seq: {d}\n", .{desc.seq}));
+        try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "head: {s}\n", .{desc.head_hex[0..]}));
+        for (desc.packs) |p| {
+            try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "pack: {s} = {s}\n", .{ p.refname, p.infohash_hex[0..] }));
+        }
+        emit(io, stdout, lines.items);
+        return;
+    }
+
+    return failUsage(io, "gt project form must be 'publish' or 'show'");
+}
+
+fn failUsage(io: std.Io, message: []const u8) noreturn {
     const stderr = std.Io.File.stderr();
     emit(io, stderr, message);
     emit(io, stderr, "\n");
@@ -179,6 +332,9 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "magnet") or std.mem.eql(u8, cmd, "magnet-clone")) {
         return magnetMain(init, cmd, &args);
     }
+    if (std.mem.eql(u8, cmd, "project")) {
+        return projectMain(init, &args);
+    }
 
     if (std.mem.eql(u8, cmd, "daemon") or std.mem.eql(u8, cmd, "fetch")) {
         var buf: [160]u8 = undefined;
@@ -211,6 +367,7 @@ test {
     _ = @import("metainfo.zig");
     _ = @import("profile.zig");
     _ = @import("magnet.zig");
+    _ = @import("project.zig");
     // The library root runs the same test corpus from the lib entry.
     _ = @import("lib.zig");
 }

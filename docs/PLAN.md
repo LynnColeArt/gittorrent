@@ -131,6 +131,16 @@ mapped to a disposition. Items land in the milestone that fits them.
   transfer path (shared with M9) for large payloads such as AI
   weights; worktree-side publish UX; tracker-side announce interop.
 
+- **M11 — project identity** (v1 landed 2026-12-18, docs/PROJECT-IDENTITY.md,
+  from Mini's design): signed project descriptors as purpose-keyed
+  BEP 44 mutable items — two-identity model preserved (artifact vs
+  project), ordinary trackers stay fully ignorant, `gt project
+  publish|show`, cross-node verification tests, e2e binding checks.
+  *Open (proposed, not built): project-index services (independently
+  operable DHT clients with search), Workbox name/trust policy,
+  encrypted descriptors for private projects (per
+  TRACKERS-AND-VISIBILITY.md).*
+
 ## Testing doctrine
 
 1. **Bencode** is directly exposed to arbitrary network traffic, so it

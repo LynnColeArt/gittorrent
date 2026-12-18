@@ -15,6 +15,7 @@ pub const metainfo = @import("metainfo.zig");
 pub const daemon = @import("daemon.zig");
 pub const helper = @import("helper.zig");
 pub const magnet = @import("magnet.zig");
+pub const project = @import("project.zig");
 
 test {
     _ = bencode;
@@ -26,4 +27,5 @@ test {
     _ = metainfo;
     _ = helper;
     _ = magnet;
+    _ = project;
 }
