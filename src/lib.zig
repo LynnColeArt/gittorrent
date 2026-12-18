@@ -14,6 +14,7 @@ pub const packdriver = @import("packdriver.zig");
 pub const metainfo = @import("metainfo.zig");
 pub const daemon = @import("daemon.zig");
 pub const helper = @import("helper.zig");
+pub const magnet = @import("magnet.zig");
 
 test {
     _ = bencode;
@@ -24,4 +25,5 @@ test {
     _ = daemon;
     _ = metainfo;
     _ = helper;
+    _ = magnet;
 }

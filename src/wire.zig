@@ -662,6 +662,45 @@ fn streamPack(self: *Conn, pack: []const u8) ConnError!void {
 // ---------------------------------------------------------------------------
 /// Sends `ask` for `sha_hex` and consumes the streamed pack. Returns the
 /// packfile bytes (caller owns) after verifying the terminator's sha1.
+/// Sends `ask` for `sha_hex` and waits only for the seeder's
+/// `sendTorrent` reply, returning the pack torrent's infohash without
+/// downloading anything. This is the step magnet printing needs: the
+/// infohash is what a magnet URI carries (`xt=urn:btih:<hex>`).
+/// Errors with `NotATorrent` when the seeder answers with the M5
+/// direct pack stream (nothing to point a magnet at).
+pub fn requestPackTorrent(
+    self: *Conn,
+    sha_hex: *const [hex_len]u8,
+) (ConnError || error{NotATorrent})![id_len]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try self.sendGittorrent(arena, try askPayload(arena, sha_hex));
+
+    var out_ih: [id_len]u8 = undefined;
+    var done = false;
+    while (!done) {
+        const frame = try self.readFrame(arena, self.cfg.msg_timeout_ms);
+        const f = frame orelse continue; // keepalive
+        if (f.msg_id != ext_msg_id) continue;
+        if (f.payload.len == 0) continue;
+        if (f.payload[0] != self.their_gittorrent_id) continue;
+
+        const dict = bencode.decode(arena, f.payload[1..]) catch return error.ProtocolMalformed;
+        const envelope = dictGet(dict, "gittorrent") orelse return error.ProtocolMalformed;
+        if (dictStr(envelope, "infoHash")) |ih_str| {
+            if (ih_str.len != hex_len) return error.ProtocolMalformed;
+            hexDecode(&out_ih, ih_str) catch return error.ProtocolMalformed;
+            done = true;
+        } else if (dictGet(envelope, "pack") != null or dictGet(envelope, "packEnd") != null) {
+            return error.NotATorrent;
+        }
+        _ = arena_state.reset(.retain_capacity);
+    }
+    return out_ih;
+}
+
 pub fn requestPack(
     self: *Conn,
     sha_hex: *const [hex_len]u8,

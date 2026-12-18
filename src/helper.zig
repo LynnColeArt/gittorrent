@@ -285,7 +285,7 @@ fn listRefs(
     }
 }
 
-fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootstrap_raw: []const u8) !void {
+pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootstrap_raw: []const u8) !void {
     if (slot.* != null) return;
     const bootstrap = try parseBootstrap(alloc, bootstrap_raw);
     defer alloc.free(bootstrap);

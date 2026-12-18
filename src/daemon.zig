@@ -48,6 +48,9 @@ pub const Daemon = struct {
     announced: std.AutoHashMapUnmanaged([40]u8, []u8) = .empty,
     /// Simple FIFO pack cache; single-threaded accept loop owns it.
     cache: std.ArrayList(CacheEntry) = .empty,
+    /// Shas that came from tag refs: their cached packs are pinned
+    /// (not FIFO-evicted) so release magnets keep finding a seeder.
+    tag_shas: std.AutoHashMapUnmanaged([40]u8, void) = .empty,
     root_key_hex: [40]u8 = undefined,
     running: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
@@ -76,6 +79,7 @@ pub const Daemon = struct {
         self.announced.deinit(self.alloc);
         for (self.cache.items) |entry| self.alloc.free(entry.pack);
         self.cache.deinit(self.alloc);
+        self.tag_shas.deinit(self.alloc);
         self.dht.deinit();
     }
 };
@@ -224,24 +228,34 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
             d.alloc.free(refs);
         }
         for (refs) |ref| {
-            if (!std.mem.eql(u8, ref.name, "HEAD")) continue;
+            // HEAD, branches, and tags all announce now: tags are what
+            // release magnets resolve against, branches make the
+            // profile honestly multi-ref. Upstream stopped at heads;
+            // the profile map is refname-keyed either way, so old
+            // consumers read it without caring.
             var sha20: [20]u8 = undefined;
             hexDecode20(&sha20, ref.sha_hex) catch continue;
             const own_peer = ownPeerPortOf(d);
             _ = d.dht.announcePeer(sha20, own_peer) catch 0;
             var hex40: [40]u8 = undefined;
             @memcpy(&hex40, ref.sha_hex);
-            const dir_copy = try d.alloc.dupe(u8, repo_dir);
-            errdefer d.alloc.free(dir_copy);
-            try d.announced.put(d.alloc, hex40, dir_copy);
-            announced_n += 1;
-            break; // HEAD only for M5 (documented simplification)
+            if (!d.announced.contains(hex40)) {
+                const dir_copy = try d.alloc.dupe(u8, repo_dir);
+                errdefer d.alloc.free(dir_copy);
+                try d.announced.put(d.alloc, hex40, dir_copy);
+                announced_n += 1;
+            }
+            // Tag-seeded packs must stay seedable past the FIFO:
+            // release magnets are only honest if the release keeps
+            // seeding.
+            if (std.mem.startsWith(u8, ref.name, "refs/tags/")) {
+                try d.tag_shas.put(d.alloc, hex40, {});
+            }
         }
         // Profile entry for this repo (name = basename of the dir).
         const base = basename(repo_dir);
         var repo_entry_refs: std.ArrayList(profile_mod.RefEntry) = .empty;
         for (refs) |ref| {
-            if (!std.mem.eql(u8, ref.name, "HEAD") and !std.mem.eql(u8, ref.name, "refs/heads/master")) continue;
             try repo_entry_refs.append(arena, .{ .name = try arena.dupe(u8, ref.name), .sha_hex = try arena.dupe(u8, ref.sha_hex) });
         }
         if (repo_entry_refs.items.len > 0) {
@@ -302,13 +316,33 @@ fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
     const name = std.fmt.bufPrint(&name_buf, "gt-{s}.pack", .{sha_hex[0..12]}) catch "pack";
     const meta = metainfo_mod.build(d.alloc, name, pack, metainfo_mod.default_piece_len) catch null;
     if (d.cache.items.len >= 8) {
-        var oldest = d.cache.orderedRemove(0);
-        d.alloc.free(oldest.pack);
-        if (oldest.meta) |*m| m.free(d.alloc);
+        // Evict the oldest unpinned entry. Pinned (tag-seeded) packs
+        // stay; the pinned set is bounded by the repo's tag count.
+        var victim: ?usize = null;
+        for (d.cache.items, 0..) |*entry, i| {
+            if (!d.tag_shas.contains(entry.sha_hex)) {
+                victim = i;
+                break;
+            }
+        }
+        if (victim) |vi| {
+            var oldest = d.cache.orderedRemove(vi);
+            d.alloc.free(oldest.pack);
+            if (oldest.meta) |*m| m.free(d.alloc);
+        }
+        // All slots pinned: keep appending anyway. The cache then
+        // holds every tag pack plus the FIFO tail; documented.
     }
     d.cache.append(d.alloc, .{ .sha_hex = sha_hex.*, .pack = pack }) catch return null;
     const new_entry = &d.cache.items[d.cache.items.len - 1];
     new_entry.meta = meta;
+    // The pack torrent is a real torrent: announce it so plain DHT
+    // consumers (magnet clones, eventually third-party clients) can
+    // find the seeder by its infohash.
+    if (meta) |*m| {
+        const own_peer = ownPeerPortOf(d);
+        _ = d.dht.announcePeer(m.infohash, own_peer) catch 0;
+    }
     return new_entry;
 }
 
