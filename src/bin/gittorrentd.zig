@@ -7,6 +7,7 @@
 //!   GT_BOOTSTRAP     optional "ip:port,..." DHT bootstrap nodes
 //!   GT_DHT_PORT      UDP listen port (default: ephemeral)
 //!   GT_PEER_PORT     TCP peer-wire port (default: ephemeral)
+//!   GT_REANNOUNCE_MS  rescan + DHT re-announce cadence (default 900000; 0 off)
 //!
 //! On startup it prints two discovery lines for operators/scripts:
 //!   `dht-port <n>` and `user-key <40 hex>`
@@ -29,11 +30,13 @@ pub fn main(init: std.process.Init) !void {
     var opt_dht_port: u16 = 0;
     var opt_peer_port: u16 = 0;
     var opt_bootstrap: []const u8 = "";
+    var opt_reannounce_ms: u64 = 900_000;
 
     if (map.get("GT_ROOT")) |v| opt_root = v;
     if (map.get("GT_STATE_FILE")) |v| opt_state = v;
     if (map.get("GT_IDENTITY_FILE")) |v| opt_identity = v;
     if (map.get("GT_BOOTSTRAP")) |v| opt_bootstrap = v;
+    if (map.get("GT_REANNOUNCE_MS")) |v| opt_reannounce_ms = std.fmt.parseInt(u64, v, 10) catch 900_000;
     if (map.get("GT_DHT_PORT")) |v| opt_dht_port = std.fmt.parseInt(u16, v, 10) catch 0;
     if (map.get("GT_PEER_PORT")) |v| opt_peer_port = std.fmt.parseInt(u16, v, 10) catch 0;
 
@@ -93,5 +96,9 @@ pub fn main(init: std.process.Init) !void {
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: dht-port {d}\n", .{dht_port}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{hex}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: serving\n", .{}));
+    // Periodic rescan + re-announce keeps long-lived repos and their
+    // pack torrents discoverable (and picks up tags made after start).
+    d.reannounce_ms = opt_reannounce_ms;
+    daemon_mod.startReannounce(&d);
     daemon_mod.serveLoop(&d);
 }

@@ -51,6 +51,12 @@ pub const Daemon = struct {
     /// Shas that came from tag refs: their cached packs are pinned
     /// (not FIFO-evicted) so release magnets keep finding a seeder.
     tag_shas: std.AutoHashMapUnmanaged([40]u8, void) = .empty,
+    /// Guards the shared maps (announced, tag_shas, cache) between the
+    /// accept loop and the periodic re-announce/rescan thread.
+    mu: Io.Mutex = .init,
+    /// Periodic re-announce + rescan cadence (0 disables the thread).
+    reannounce_ms: u64 = 900_000,
+    reannounce_thread: ?std.Thread = null,
     root_key_hex: [40]u8 = undefined,
     running: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
@@ -202,6 +208,9 @@ fn joinName(d: *Daemon, base: []const u8, sub: []const u8) ![]const u8 {
 /// Announces every exported repo's HEAD and publishes the profile.
 /// Returns the number of announced repos.
 pub fn scanAndAnnounce(d: *Daemon) !usize {
+    // Announcements themselves (DHT RPCs) run unlocked; the shared
+    // maps below take d.mu per touch so serving never stalls behind a
+    // slow announce.
     var repo_dirs: std.ArrayList([]u8) = .empty;
     defer {
         for (repo_dirs.items) |r| d.alloc.free(r);
@@ -239,6 +248,8 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
             _ = d.dht.announcePeer(sha20, own_peer) catch 0;
             var hex40: [40]u8 = undefined;
             @memcpy(&hex40, ref.sha_hex);
+            d.mu.lockUncancelable(d.io);
+            defer d.mu.unlock(d.io);
             if (!d.announced.contains(hex40)) {
                 const dir_copy = try d.alloc.dupe(u8, repo_dir);
                 errdefer d.alloc.free(dir_copy);
@@ -296,6 +307,7 @@ pub fn run(d: *Daemon, bootstraps: []const dht_mod.Addr) !void {
 
 /// The wire PackSource: looks in the cache, falls back to
 /// `git pack-objects --stdout --revs`, then caches (FIFO, bounded).
+/// Callers hold d.mu.
 fn packSourceFor(ctx: *anyopaque, sha_hex: *const [40]u8) ?[]const u8 {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
     _ = ensureCachedPack(d, sha_hex);
@@ -306,6 +318,7 @@ fn packSourceFor(ctx: *anyopaque, sha_hex: *const [40]u8) ?[]const u8 {
 }
 
 /// LRU-ish: builds the pack for `sha_hex` and its metainfo, caches.
+/// Callers hold d.mu.
 fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
     for (d.cache.items) |*entry| {
         if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) return entry;
@@ -350,6 +363,8 @@ fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
 /// rendezvous infohash against the cached metainfo entries.
 fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.TorrentPack {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
+    d.mu.lockUncancelable(d.io);
+    defer d.mu.unlock(d.io);
     for (d.cache.items) |*entry| {
         const m = entry.meta orelse continue;
         if (std.mem.eql(u8, &m.infohash, infohash)) {
@@ -362,11 +377,58 @@ fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.Torr
 /// sendTorrent for `sha_hex`: builds/caches the pack + metainfo.
 fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
+    d.mu.lockUncancelable(d.io);
+    defer d.mu.unlock(d.io);
     const entry_ptr = ensureCachedPack(d, sha_hex) orelse return null;
     const m = entry_ptr.meta orelse return null;
     var ih_hex: [40]u8 = undefined;
     encodeHex40(&ih_hex, &m.infohash);
     return .{ .infohash_hex = ih_hex, .info_bencoded = m.info_bencoded, .bytes = entry_ptr.pack };
+}
+
+/// Periodic maintenance: rescan (so tags/branches created after
+/// startup get announced) and re-announce everything currently
+/// served, including cached pack torrents. Announcements are one-shot
+/// in the BitTorrent DHT; swarms decay, so this loop is what keeps a
+/// long-lived seeded repo actually discoverable.
+pub fn reannounceLoop(d: *Daemon) void {
+    while (d.running.load(.acquire)) {
+        var waited: u64 = 0;
+        while (waited < d.reannounce_ms and d.running.load(.acquire)) {
+            d.io.sleep(
+                .{ .nanoseconds = 250 * std.time.ns_per_ms },
+                .awake,
+            ) catch {};
+            waited += 250;
+        }
+        if (!d.running.load(.acquire)) return;
+        // PackTorrent re-announcements: one announce per cached pack.
+        d.mu.lockUncancelable(d.io);
+        var pack_ihs: [8][20]u8 = undefined;
+        var n_packs: usize = 0;
+        for (d.cache.items) |*entry| {
+            if (entry.meta) |*m| {
+                if (n_packs < pack_ihs.len) {
+                    pack_ihs[n_packs] = m.infohash;
+                    n_packs += 1;
+                }
+            }
+        }
+        const own_peer = ownPeerPortOf(d);
+        d.mu.unlock(d.io);
+        for (pack_ihs[0..n_packs]) |ih| {
+            _ = d.dht.announcePeer(ih, own_peer) catch 0;
+        }
+        // Rescan: announces new commits and new tags; the profile
+        // republishes with a strictly greater seq from the store.
+        _ = scanAndAnnounce(d) catch 0;
+    }
+}
+
+/// Spawns the re-announce/rescan thread when cadence is enabled.
+pub fn startReannounce(d: *Daemon) void {
+    if (d.reannounce_ms == 0) return;
+    d.reannounce_thread = std.Thread.spawn(.{}, reannounceLoop, .{d}) catch null;
 }
 
 /// Accept loop; call on a dedicated thread (or inline for tests).
