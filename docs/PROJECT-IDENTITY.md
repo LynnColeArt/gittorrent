@@ -76,12 +76,67 @@ freshness of its cache, name reputation) is that operator's problem.
   descriptor), while the profile continues to resolve refs under the
   same signed identity.
 
+## Identity lifecycle (post-review, 2026-12-18)
+
+Mini's review of the first descriptor implementation drove four
+changes, landed immediately:
+
+**1. Per-project derivation contexts.** The first version derived ONE
+project key from the publisher's master seed -- architecturally
+wrong (it collapsed every project under one seed onto one identity).
+`publish` now takes a stable project `handle` (default: a slug of the
+name; `--handle` to pin it) and derives
+`HKDF(hubnot-purpose-keys-v1, "hubnot-project-descriptor-v1:<handle>")`
+-- N projects under one seed get N independent keypairs, item keys,
+and sequence timelines. The handle is carried in the descriptor (a
+stable derivation context is needed by any ownership-transfer story).
+
+**2. Sequence robustness: concurrency, recovery, freshness.**
+- `SeqStore.claim` atomically claims-and-records under a mutex;
+  concurrent publishers (tested with real threads) get provably
+  distinct, gap-free sequences -- no accidental reuse.
+- **Lost local state no longer locks a publisher out**: `publish`
+  first observes the DHT's current level for the item key (an
+  authenticated read) and only then claims. A lost file, or a backup
+  restored from an older revision, recovers to `max(local, observed)`
+  -- tested end-to-end in the "lost local state" test.
+- **Freshness is the consumer's job, and this is by design**: a stale
+  peer replaying an older, correctly signed descriptor can beat a
+  fresh one on the wire (DHT get ordering is not a linearizable
+  feed). Consumers must remember the highest verified
+  `(project_key, seq)` they have observed and reject lower ones
+  (`gt project show` surfaces `seq` for exactly this). Trackers stay
+  sequence-blind; indexes SHOULD track observed maxima.
+
+**3. Addressable vs searchable discovery.** `gt project show <key>`
+solves the former only. Finding unknown projects by name/category is
+the distributed-directory milestone (M12, proposed): deliberately built
+as ordinary Hubnot projects carrying standardized, signed project
+lists -- directories are projects too -- so the ecosystem self-hosts.
+Not a new wire protocol; a convention over the same primitives.
+
+**4. Private visibility stays a declaration of intent.** Enforced
+privacy requires encrypted descriptors + authenticated invitations +
+a leak model for DHT announcements (TRACKERS-AND-VISIBILITY.md);
+advertising projects as private BEFORE that exists would be dishonest.
+The `vis: private` value is carried but must not be trusted as access
+control until that work lands.
+
+## Transfer and collective governance (designed for, not built)
+
+The descriptor now carries the stable derivation context (`handle`),
+which is the hook ownership transfer needs: a future descriptor
+version can be re-signed under new maintainer keys that reference the
+same handle, with the old item publishing a signed handoff. Nothing in
+today's envelope blocks that, and nothing today implements it --
+collective governance is future work by explicit decision.
+
 ## Implementation map
 
 - `src/bep44.zig` — purpose-derived keys (separate HKDF salt).
-- `src/project.zig` — descriptor encode/decode/publish/fetch, seq store
-  integration, tests (cross-node publish/fetch, monotonicity, unknown
-  project).
+- `src/project.zig` — descriptor encode/decode/publish/fetch, per-
+  project derivation contexts, concurrency/recovery/lost-state tests,
+  cross-node verification tests.
 - `src/main.zig` — `gt project publish|show`.
 - `e2e.sh` — publish with the daemon's own identity files, show
   verification incl. pack binding.

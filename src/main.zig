@@ -173,10 +173,15 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
     var positionals: std.ArrayList([]const u8) = .empty;
     var via: ?[]const u8 = null;
     var vis_arg: []const u8 = "public";
+    var handle_arg: ?[]const u8 = null;
     var packs: std.ArrayList(project_mod.PackRef) = .empty;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--via")) {
             via = args.next() orelse return failUsage(io, "--via needs a host:port");
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--handle")) {
+            handle_arg = args.next() orelse return failUsage(io, "--handle needs a stable project handle");
             continue;
         }
         if (std.mem.eql(u8, arg, "--vis")) {
@@ -235,6 +240,24 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         }
         const identity = bep44.Identity{ .master_seed = seed };
 
+        // The handle is the per-project derivation context: stable for
+        // the project's lifetime, unique per project under one seed.
+        const handle = handle_arg orelse blk: {
+            var slug: []const u8 = name;
+            var cleaned: [64]u8 = undefined;
+            var n: usize = 0;
+            for (name) |c| {
+                if (n >= cleaned.len) break;
+                cleaned[n] = if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_')
+                    std.ascii.toLower(c)
+                else
+                    '-';
+                n += 1;
+            }
+            slug = cleaned[0..n];
+            break :blk slug;
+        };
+
         var store = profile_mod.SeqStore.init(alloc, io, state_path);
         store.load() catch {};
         defer store.map.deinit(alloc);
@@ -247,7 +270,7 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         };
         helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
         const vis = project_mod.Visibility.parse(vis_arg) orelse return failUsage(io, "--vis must be public|unlisted|private");
-        const res = project_mod.publish(&identity, &store, slot.?, name, &head, packs.items, vis, alloc) catch |e| {
+        const res = project_mod.publish(&identity, &store, slot.?, handle, name, &head, packs.items, vis, alloc) catch |e| {
             var b2: [96]u8 = undefined;
             const m2 = std.fmt.bufPrint(&b2, "gt: project publish failed: {any}\n", .{e}) catch "gt: project publish failed\n";
             emit(io, stderr, m2);
@@ -275,7 +298,7 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
             alloc.destroy(n);
         };
         helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
-        const desc = project_mod.fetch(slot.?, arena, key_arg[0..40]) catch |e| {
+        const desc = project_mod.fetch(slot.?, arena, key_arg[0..40], alloc) catch |e| {
             var b2: [96]u8 = undefined;
             const m2 = std.fmt.bufPrint(&b2, "gt: project show failed: {any}\n", .{e}) catch "gt: project show failed\n";
             emit(io, stderr, m2);
@@ -284,6 +307,7 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         var buf: [160]u8 = undefined;
         var lines: std.ArrayList(u8) = .empty;
         defer lines.deinit(arena);
+        try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "handle: {s}\n", .{desc.handle}));
         try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "name: {s}\n", .{desc.name}));
         try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "visibility: {s}\n", .{desc.vis.str()}));
         try lines.appendSlice(arena, try std.fmt.bufPrint(&buf, "seq: {d}\n", .{desc.seq}));

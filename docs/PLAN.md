@@ -141,6 +141,14 @@ mapped to a disposition. Items land in the milestone that fits them.
   encrypted descriptors for private projects (per
   TRACKERS-AND-VISIBILITY.md).*
 
+- **M12 — distributed searchable directories (proposal)**: Mini's
+  recursive self-hosting design -- directories are ordinary Hubnot
+  projects carrying standardized, signed project lists, so projects
+  and directories both distribute over the same primitives and
+  Workbox can discover both without a central authority. The
+  descriptor verification primitive (M11) is the building block.
+  *Not started; recorded as the next milestone on the discovery track.*
+
 ## Testing doctrine
 
 1. **Bencode** is directly exposed to arbitrary network traffic, so it

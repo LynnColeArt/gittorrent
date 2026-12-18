@@ -132,6 +132,7 @@ case "$PROJECT_KEY" in
 esac
 GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" project show "$PROJECT_KEY" > "$ROOT/project.show" 2>&1 \
     || { echo "E2E FAIL: project show failed"; exit 1; }
+grep -q "handle: stickman" "$ROOT/project.show" || { echo "E2E FAIL: project handle"; exit 1; }
 grep -q "name: stickman" "$ROOT/project.show" || { echo "E2E FAIL: project name"; exit 1; }
 grep -q "head: $DST_SHA" "$ROOT/project.show" || { echo "E2E FAIL: project head"; exit 1; }
 grep -q "pack: refs/heads/main = $PACK_IH" "$ROOT/project.show" || { echo "E2E FAIL: project pack binding"; exit 1; }

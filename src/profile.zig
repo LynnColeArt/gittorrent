@@ -12,6 +12,7 @@
 //! strictly greater `seq` (BEP 44 rejects otherwise).
 
 const std = @import("std");
+const Io = std.Io;
 const bencode = @import("bencode.zig");
 const dht_mod = @import("dht.zig");
 const bep44 = @import("bep44.zig");
@@ -57,6 +58,8 @@ pub const SeqStore = struct {
     io: std.Io,
     path: []const u8,
     map: std.AutoHashMapUnmanaged([20]u8, u64) = .empty,
+    /// Serializes claim/record between threads sharing one store.
+    mu: Io.Mutex = .init,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, path: []const u8) SeqStore {
         return .{ .alloc = alloc, .io = io, .path = path };
@@ -92,13 +95,40 @@ pub const SeqStore = struct {
     }
 
     /// Next sequence for `key`: strictly greater than any number seen
-    /// for it (loaded from disk or recorded in this process).
+    /// for it (loaded from disk, recorded in this process, or observed
+    /// on the DHT via `observe`). Callers that want an atomic
+    /// claim-and-record pass should use `claim`.
     pub fn nextSeq(self: *SeqStore, key: *const [20]u8) u64 {
         return (self.map.get(key.*) orelse 0) + 1;
     }
 
+    /// Raises the store's notion of a key's level to at least `seq`
+    /// (e.g. a sequence observed on the network). Never lowers it.
+    pub fn observe(self: *SeqStore, key: *const [20]u8, seq: u64) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.map.get(key.*) orelse 0 < seq) {
+            self.map.put(self.alloc, key.*, seq) catch {};
+        }
+    }
+
+    /// Atomically claims the next usable sequence and records it --
+    /// the unit of work for concurrent publishers. Never reuses a
+    /// number the store has already given out or observed.
+    pub fn claim(self: *SeqStore, key: *const [20]u8) u64 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const next = (self.map.get(key.*) orelse 0) + 1;
+        self.map.put(self.alloc, key.*, next) catch {};
+        return next;
+    }
+
     /// Records that `seq` was used for `key` and persists the store.
     pub fn record(self: *SeqStore, key: *const [20]u8, seq: u64) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const prev = self.map.get(key.*) orelse 0;
+        if (prev >= seq) return; // never let anything lower the level
         try self.map.put(self.alloc, key.*, seq);
         const fs = std.Io.Dir.cwd();
         const file = try fs.createFile(self.io, self.path, .{ .truncate = true });
