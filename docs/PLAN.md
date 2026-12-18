@@ -216,6 +216,23 @@ mapped to a disposition. Items land in the milestone that fits them.
   parentage, refuted push with an explanation). Push stays
   fetch-only; T1 (actor-keyed discovery), T2 (write side) open.
 
+- **Hubnot T1 — actor-keyed discovery (landed 2026-12-18)**:
+  `bep44.ActorProfile` signs shard 0 with the actor key itself, so the
+  profile root sits at `sha1(actor pubkey)` and every consumer holding
+  the actor's public key derives the `gittorrent://` URL key offline
+  (`gt actor root <64-hex-pubkey>`); shards >= 1 remain HKDF children
+  under a salt of their own (`gittorrent-actor-profile-shards-v1`), so
+  one 32-byte seed can hold both the artifact and actor roles with no
+  shard shared (cross-node test: both chains resolve completely from
+  one seed's two identities). `gittorrentd` mirrors the same profile
+  under the actor identity when `GT_ACTOR_KEY_FILE` names the actor's
+  raw 32-byte seed — read, never minted; announces already carry every
+  `refs/hn/*` head (T0), the export-ok privacy gate carries over, and
+  e2e section 10 clones through the actor root with both negatives
+  (private repo uncloneable, random root resolves nothing).
+  `docs/HUBNOT-INTEGRATION.md` records the design; T2 (write side)
+  stays deferred.
+
 ## Testing doctrine
 
 1. **Bencode** is directly exposed to arbitrary network traffic, so it

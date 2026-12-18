@@ -74,15 +74,39 @@ exists on this machine); the transport is refname-agnostic, so the
 ride is identical, but the real-repo run stays open as an honest
 checkmark.
 
-**T1 — peer-seeded collaboration facts (a real project, 1–2
-milestones).** Each Hubnot actor's device runs `gittorrentd` rooted at
-the repo, announces `refs/hn/*` commit SHAs, and self-publishes a BEP 44
-profile shard set keyed by (a derivative of) the actor's Ed25519
-identity. Then `refs/hn/actors/<fingerprint>` chains are discoverable
-by actor, not by forge URL. Integration surface: a config/env surface
-already exists (`GT_*`), plus a documented mapping table in the
-profile's `repositories` schema (e.g. repo entry per actor chain).
-No changes to fact formats — facts remain exact-byte git histories.
+**T1 — peer-seeded collaboration facts (LANDED 2026-12-18).** Each
+Hubnot actor's device runs `gittorrentd` rooted at the repo, announces
+`refs/hn/*` commit SHAs (T0 semantics: every ref announces), and
+self-publishes the profile a SECOND time under the actor identity:
+`GT_ACTOR_KEY_FILE` names the actor's raw 32-byte ed25519 seed — the
+actor's own key, never minted here (a missing file refuses to start
+rather than inventing an actor).
+
+The decision that makes "by actor, not by forge URL" real is WHERE
+THE ROOT SITS. Shard 0 of the actor profile is signed by the actor
+key ITSELF (no HKDF indirection), so its BEP 44 item key is
+`sha1(actor public key)` — computed by any consumer from the actor's
+public key alone (`gt actor root <64-hex-pubkey>`: offline, no
+secret). Had the root been an HKDF child of the seed, only the
+key-holder could have derived its location, and discovery-by-actor
+would have quietly meant discovery-by-holder. Shards >= 1 are HKDF
+children under their own salt (`gittorrent-actor-profile-shards-v1`),
+so one and the same 32-byte seed can stay an artifact-scope identity
+elsewhere without either namespace stepping on the other —
+cross-node-tested: 60 repositories published under both identities
+from one seed, each chain resolving completely from its own root with
+no shard shared (`src/profile.zig`, `src/bep44.zig` tests). The
+daemon banner prints `actor-key <hex>` when the actor identity is
+configured, and e2e section 10 clones through the actor root — the
+user key absent from that flow — plus the honest negatives: the
+private repo stays uncloneable by actor key, and a random root
+resolves nothing.
+
+Open for this tier: consuming an actual Hubnot `.git/hn/` key store
+(the file formats live in hubnot/hubnot-zig; gittorrent reads a plain
+32-byte seed) and running the flow against repositories produced by
+real Hubnot tooling. No changes to fact formats — facts remain
+exact-byte git histories.
 
 **T2 — push path (the honest gap).** Upstream GitTorrent never
 implemented a write side; Hubnot's `sync` is bidirectional. Options:
@@ -115,9 +139,10 @@ implemented a write side; Hubnot's `sync` is bidirectional. Options:
 
 ## Recommendation
 
-T0 landed (2026-12-18; e2e section 9 and the tier note above). Next
-is T1, the strategically interesting one: actor-keyed DHT discovery
-for collaboration facts. The run against real Hubnot tooling output
-remains open whenever a facts-bearing repository is available on this
-machine. Defer T2 until the pull-based model shows its limits in
-practice.
+T0 landed (2026-12-18; e2e section 9 and the tier note above), and T1
+landed the same day (e2e section 10; the actor-keyed tier above) —
+discovery by actor key works today at the same surface `gt project
+show` proved for project keys. The runs against real Hubnot tooling
+output remain open whenever a facts-bearing repository is available
+on this machine. Defer T2 until the pull-based model shows its limits
+in practice.

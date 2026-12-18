@@ -179,10 +179,15 @@ fn encodeShardValue(
 pub const max_shard_pages: usize = 1024;
 
 /// Publishes `repos` as a sharded, signed profile chain.
-/// Sequence numbers come from `seqs`; `seqs[i]` must be ≥ 1.
+/// `identity` is any type exposing the shard-signing surface —
+/// `shardItemKey(u32)`, `signShard(u32, seq, v)`, `shardPubBytes(u32)`:
+/// `bep44.Identity` (artifact/user scope, all shards HKDF-derived) or
+/// `bep44.ActorProfile` (shard 0 signed by the actor key itself, root
+/// publicly derivable). Sequence numbers come from `seqs`; `seqs[i]`
+/// must be ≥ 1.
 pub fn publishProfile(
     node: *dht_mod.Dht,
-    identity: *const bep44.Identity,
+    identity: anytype,
     allocator: std.mem.Allocator,
     repos: []const RepoEntry,
     next_seq: *const fn (key: *const [20]u8, ctx: ?*anyopaque) u64,
@@ -560,4 +565,108 @@ test "two nodes: 1000-repository profile publishes and fetches completely" {
 
     const fs = std.Io.Dir.cwd();
     fs.deleteTree(io, "tmp-scale-seqs.txt") catch {};
+}
+
+// T1 actor-keyed discovery acceptance: an actor's device publishes the
+// same repos under the actor identity too; a consumer holding only the
+// actor's PUBLIC key computes the root on their own (sha1 of pubkey)
+// and resolves the whole chain cross-node — with an independently
+// resolvable user-key profile as well, and no namespace mixing between
+// the two identities even under one seed.
+test "two nodes: actor-keyed profile resolves from the public key alone" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    const net = std.Io.net;
+
+    var node_a = try dht_mod.Dht.init(
+        alloc,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .rpc_timeout_ms = 500, .recv_drain_ms = 100, .rpc_poll_ms = 4 },
+    );
+    defer node_a.deinit();
+    var node_b = try dht_mod.Dht.init(
+        alloc,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        .{ .rpc_timeout_ms = 500, .recv_drain_ms = 100, .rpc_poll_ms = 4 },
+    );
+    defer node_b.deinit();
+    try node_a.start();
+    try node_b.start();
+
+    const b_addr = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = node_b.self_addr.port };
+    try testing.expectEqual(@as(usize, 1), try node_a.bootstrap(&[_]dht_mod.Addr{b_addr}));
+
+    // Enough repos to force shard >= 1 into the actor chain.
+    var repos: [60]RepoEntry = undefined;
+    var name_bufs: [60][12]u8 = undefined;
+    var refs_bufs: [60][2]RefEntry = undefined;
+    var sha_bufs: [60][2][40]u8 = undefined;
+    for (0..60) |i| {
+        name_bufs[i] = undefined;
+        const name = try std.fmt.bufPrint(&name_bufs[i], "repo-{d:0>3}", .{i});
+        sha_bufs[i][0] = [_]u8{2} ** 40;
+        sha_bufs[i][1] = [_]u8{3} ** 40;
+        refs_bufs[i] = [_]RefEntry{
+            .{ .name = "refs/heads/main", .sha_hex = &sha_bufs[i][0] },
+            .{ .name = "refs/hn/actors/x", .sha_hex = &sha_bufs[i][1] },
+        };
+        repos[i] = .{ .name = name, .refs = &refs_bufs[i] };
+    }
+
+    const actor_seed = [_]u8{9} ** 32;
+    const actor = bep44.ActorProfile{ .actor_seed = actor_seed };
+    const artifacts = bep44.Identity{ .master_seed = actor_seed };
+    var store = SeqStore.init(alloc, io, "tmp-t1-seqs.txt");
+    defer store.map.deinit(alloc);
+
+    const actor_res = try publishProfile(
+        &node_a,
+        &actor,
+        alloc,
+        &repos,
+        &Helper.nextSeq,
+        @ptrCast(&store),
+        &Helper.record,
+    );
+    defer {
+        alloc.free(actor_res.shard_keys);
+        alloc.free(actor_res.seqs);
+    }
+    const user_res = try publishProfile(
+        &node_a,
+        &artifacts,
+        alloc,
+        &repos,
+        &Helper.nextSeq,
+        @ptrCast(&store),
+        &Helper.record,
+    );
+    defer {
+        alloc.free(user_res.shard_keys);
+        alloc.free(user_res.seqs);
+    }
+
+    // Genuinely sharded actor chain, rooted at sha1(actor pubkey) —
+    // the root a consumer derives WITHOUT any secret material.
+    try testing.expect(actor_res.seqs.len > 1);
+    const derived_root = bep44.actorRootItemKey(&actor.shardPubBytes(0));
+    try testing.expectEqualSlices(u8, &actor_res.root_key, &derived_root);
+
+    // Cross-node: the whole actor chain walks and completes from the
+    // publicly derived root.
+    const merged_actor = try fetchProfile(&node_b, alloc, &derived_root, max_shard_pages);
+    defer freeMerged(alloc, merged_actor);
+    try testing.expectEqual(@as(usize, 60), merged_actor.len);
+
+    // The user-key profile mirrors the same content under its own root;
+    // the two identities share no shard items even under one seed.
+    const merged_user = try fetchProfile(&node_b, alloc, &user_res.root_key, max_shard_pages);
+    defer freeMerged(alloc, merged_user);
+    try testing.expectEqual(@as(usize, 60), merged_user.len);
+    try testing.expect(!std.mem.eql(u8, &user_res.root_key, &actor_res.root_key));
+
+    const fs = std.Io.Dir.cwd();
+    fs.deleteTree(io, "tmp-t1-seqs.txt") catch {};
 }

@@ -181,6 +181,66 @@ pub const Identity = struct {
     }
 };
 
+/// A Hubnot actor's raw ed25519 seed, used as a profile identity whose
+/// root location is publicly derivable. Shard 0 is signed by the actor
+/// key ITSELF (no HKDF), so the profile's root item key is
+/// `sha1(actor public key)` — computed by `actorRootItemKey` below —
+/// and any consumer holding only the actor's public key can resolve
+/// everything the profile lists, with no out-of-band key material
+/// ("discovery by actor, not by forge URL"). Shards >= 1 are HKDF
+/// children of the actor seed under their own salt, so an actor's
+/// gittorrent shard namespace cannot collide with any other use of the
+/// same seed (different salt from `Identity`: the same 32 bytes must
+/// be free to remain an artifact-scope identity elsewhere).
+pub const ActorProfile = struct {
+    actor_seed: [secret_seed_len]u8,
+
+    fn shardSeed(self: *const ActorProfile, shard: u32) [secret_seed_len]u8 {
+        if (shard == 0) return self.actor_seed;
+        const prk = Hkdf.extract("gittorrent-actor-profile-shards-v1", &self.actor_seed);
+        var shard_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &shard_bytes, shard, .big);
+        var out: [secret_seed_len]u8 = undefined;
+        Hkdf.expand(&out, &shard_bytes, prk);
+        return out;
+    }
+
+    pub fn shardKeyPair(self: *const ActorProfile, shard: u32) Ed25519.KeyPair {
+        return Ed25519.KeyPair.generateDeterministic(self.shardSeed(shard)) catch unreachable;
+    }
+
+    /// The BEP 44 lookup key for a shard: sha1(derived pubkey).
+    /// Shard 0's is `sha1(actor pubkey)` by construction.
+    pub fn shardItemKey(self: *const ActorProfile, shard: u32) [20]u8 {
+        const kp = self.shardKeyPair(shard);
+        const pk_bytes = kp.public_key.toBytes();
+        var key: [20]u8 = undefined;
+        itemKeyForBytes(&key, &pk_bytes);
+        return key;
+    }
+
+    /// The shard's 32-byte public key for transport (`k` field).
+    pub fn shardPubBytes(self: *const ActorProfile, shard: u32) [pubkey_len]u8 {
+        const kp = self.shardKeyPair(shard);
+        return kp.public_key.toBytes();
+    }
+
+    pub fn signShard(self: *const ActorProfile, shard: u32, seq: u64, v: []const u8) AuthError![sig_len]u8 {
+        const kp = self.shardKeyPair(shard);
+        var scratch_buf: [value_max + 32]u8 = undefined;
+        return signSeqValue(&kp, seq, v, &scratch_buf);
+    }
+};
+
+/// The consumer-side derivation: an actor's profile root item key from
+/// the actor's public key alone. No secret material involved — this is
+/// the property that makes actor-keyed discovery work at all.
+pub fn actorRootItemKey(actor_pubkey: *const [pubkey_len]u8) [20]u8 {
+    var key: [20]u8 = undefined;
+    itemKeyForBytes(&key, actor_pubkey);
+    return key;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -255,4 +315,37 @@ test "shard keys derive deterministically and independently" {
     const sig0 = try ident.signShard(0, 0, "v0");
     var scratch0: [value_max + 32]u8 = undefined;
     try verifySeqValue(&pk0, 0, "v0", &sig0, &scratch0);
+}
+
+test "actor profile: root is sha1(actor pubkey); domains don't mix" {
+    const actor_seed = [_]u8{ 3, 1, 4 } ++ [_]u8{1} ** 29;
+    const actor = ActorProfile{ .actor_seed = actor_seed };
+
+    // Shard 0 IS signed by the actor key itself: its public key is the
+    // root's transport key, so the consumer-side derivation — from the
+    // actor's PUBLIC key alone — lands on the same root item key.
+    const root_pub = actor.shardPubBytes(0);
+    try testing.expectEqualSlices(
+        u8,
+        &actor.shardItemKey(0),
+        &actorRootItemKey(&root_pub),
+    );
+
+    // Determinism, independence, and the public-derivation property
+    // for later shards (which the consumer does NOT need to derive).
+    try testing.expectEqualSlices(u8, &actor.shardItemKey(1), &actor.shardItemKey(1));
+    try testing.expect(!std.mem.eql(u8, &actor.shardItemKey(0), &actor.shardItemKey(1)));
+
+    // Signatures cross-verify against the actor key for shard 0.
+    const sig0 = try actor.signShard(0, 1, "v0");
+    var scratch0: [value_max + 32]u8 = undefined;
+    try verifySeqValue(&root_pub, 1, "v0", &sig0, &scratch0);
+
+    // Domain separation: the SAME 32 bytes treated as an artifact-scope
+    // Identity derive completely different shard keys — one seed can
+    // hold both roles without either namespace stepping on the other.
+    const artifact = Identity{ .master_seed = actor_seed };
+    const artifact_root = artifact.shardItemKey(0);
+    try testing.expect(!std.mem.eql(u8, &actor.shardItemKey(0), &artifact_root));
+    try testing.expect(!std.mem.eql(u8, &actor.shardItemKey(1), &artifact.shardItemKey(1)));
 }

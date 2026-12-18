@@ -58,11 +58,15 @@ HN_TREE2=$(printf '100644 blob %s\tfact.json\n' "$HN_BLOB2" | git -C "$ROOT/src-
 HN_PROPOSAL_REF=refs/hn/proposals/c42b4993ba49901d7e44d32b3c073d613e458601254d7642745a10ae8ec0b4bd
 HN_PROPOSAL_SHA=$(git -C "$ROOT/src-repo" commit-tree "$HN_TREE2" -p "$HN_ACTOR_SHA" -m "hn: proposal chain head")
 git -C "$ROOT/src-repo" update-ref "$HN_PROPOSAL_REF" "$HN_PROPOSAL_SHA"
+# The actor key is externally owned (a Hubnot actor's raw 32-byte
+# ed25519 seed; the daemon refuses to mint one) — the e2e plays actor.
+head -c 32 /dev/urandom > "$ROOT/actor.seed"
 
 # 2. the daemon
 GT_ROOT="$ROOT" \
 GT_STATE_FILE="$ROOT/seqs.txt" \
 GT_IDENTITY_FILE="$ROOT/identity.seed" \
+GT_ACTOR_KEY_FILE="$ROOT/actor.seed" \
 GT_PACK_CACHE="$ROOT/packs" \
 "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
@@ -78,7 +82,8 @@ while :; do
     fi
     DHT_PORT=$(sed -n 's/^gt: dht-port //p' "$ROOT/daemon.log" | tail -1)
     USER_KEY=$(sed -n 's/^gt: user-key //p' "$ROOT/daemon.log" | tail -1)
-    [ -n "$DHT_PORT" ] && [ -n "$USER_KEY" ] && break
+    ACTOR_KEY=$(sed -n 's/^gt: actor-key //p' "$ROOT/daemon.log" | tail -1)
+    [ -n "$DHT_PORT" ] && [ -n "$USER_KEY" ] && [ -n "$ACTOR_KEY" ] && break
     sleep 0.2
 done
 
@@ -188,4 +193,25 @@ if GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
 fi
 grep -qi "push" "$ROOT/hn-push.log" \
     || { echo "E2E FAIL: push failed without explanation"; cat "$ROOT/hn-push.log"; exit 1; }
+
+# 10. T1: discovery by actor. The same profile is also published under
+# the actor key itself (root = sha1(actor pubkey), printed by the
+# daemon banner), so a consumer holding only the actor key clones
+# every listed repo — the user-key is absent from this flow entirely.
+rm -rf "$ROOT/dst-actor"
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git clone "gittorrent://$ACTOR_KEY/src-repo" "$ROOT/dst-actor" > "$ROOT/clone-actor.log" 2>&1 \
+    || { echo "E2E FAIL: actor-keyed clone failed"; tail -4 "$ROOT/clone-actor.log"; exit 1; }
+ACTOR_CLONE_SHA=$(git -C "$ROOT/dst-actor" rev-parse HEAD)
+[ "$ACTOR_CLONE_SHA" = "$DST_SHA" ] || { echo "E2E FAIL: actor clone head mismatch"; exit 1; }
+grep -q "peer-to-peer git works" "$ROOT/dst-actor/hello.txt" || { echo "E2E FAIL: actor clone content mismatch"; exit 1; }
+# Privacy carries over: the unexported repo is in neither profile.
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git clone "gittorrent://$ACTOR_KEY/private" "$ROOT/dst-actor-private" > "$ROOT/clone-actor-private.log" 2>&1 \
+    && { echo "E2E FAIL: unexported repo was cloneable via actor key"; exit 1; }
+# And a root nobody published resolves nothing.
+FAKE_ROOT=$(head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n')
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git clone "gittorrent://$FAKE_ROOT/src-repo" "$ROOT/dst-fake" > "$ROOT/clone-fake.log" 2>&1 \
+    && { echo "E2E FAIL: a random root resolved the repo"; exit 1; }
 echo "E2E OK"

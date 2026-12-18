@@ -106,7 +106,10 @@ flowchart LR
   string, sequence monotonicity, persisted across restarts.
 - **Profiles** — HKDF-sharded keypairs with `next` continuation chains, so a
   profile of any size fits the 1,000-byte mutable-item cap that upstream
-  simply refused to handle.
+  simply refused to handle. An actor-rooted variant (`bep44.ActorProfile`)
+  signs shard 0 with the actor's own ed25519 key, putting the profile root
+  at `sha1(actor pubkey)` — a hubnot actor is discoverable from the actor's
+  public key alone, no forge URL anywhere.
 - **Peer wire** — BEP 3/10 handshake/framing plus upstream's actual
   `ut_gittorrent` extension shapes (we read the npm source, not just the README).
 - **Piece engine** — single-file metainfo with a content-derived infohash,
@@ -171,9 +174,11 @@ Roadmap (feasibility researched in [docs/HUBNOT-INTEGRATION.md](docs/HUBNOT-INTE
    `git fetch --atomic +refs/hn/*:refs/hn/*` — Hubnot's entire external
    transport seam — lands the collaboration chains through the DHT
    (e2e section 9; research in [docs/HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md)).
-2. **T1 — the interesting one.** Each actor's device seeds its own repository
-   and facts; the actor's ed25519 identity keys its BEP 44 profile. Facts
-   become discoverable *by actor*, not by forge URL.
+2. **T1 — landed 2026-12-18.** The actor's ed25519 identity keys a second
+   publication of the profile: shard 0 is signed by the actor key
+   itself, so the profile root is `sha1(actor pubkey)` — computable by
+   any consumer from the actor's public key alone (`gt actor root`),
+   with no forge URL and no out-of-band key (e2e section 10).
 3. **T2 — the honest gap.** A write/publish side (Hubnot's `sync` is
    bidirectional; upstream GitTorrent never built one). Publication
    snapshots, a Hubnot concept, are the natural unit.
@@ -198,8 +203,15 @@ Head-to-head against the 2015 Node original: `docs/BENCHMARKS-UPSTREAM.md`.
 
 ```sh
 cd my-repo && touch .git/git-daemon-export-ok   # explicit opt-in: nothing announces without it
-GT_ROOT="$HOME/repos" gittorrentd              # prints: dht-port, user-key, serving
-# cloners:
+GT_ROOT="$HOME/repos" gittorrentd              # prints: dht-port, user-key, peer-port, serving
+# discovery by actor (T1): GT_ACTOR_KEY_FILE holds a Hubnot actor's raw
+# 32-byte ed25519 seed — never minted here — and consumers derive the
+# gittorrent:// URL key from the actor's public key alone:
+GT_ACTOR_KEY_FILE="$HOME/repos/actor.seed" GT_ROOT="$HOME/repos" gittorrentd
+GT_ACTOR_ROOT=$(gt actor root "$ACTOR_PUBKEY")  # offline; 40-hex
+GT_BOOTSTRAP="127.0.0.1:<dht-port>" git clone "gittorrent://$GT_ACTOR_ROOT" <repo>
+# cloners via the ordinary user key:
+GT_ROOT="$HOME/repos" gittorrentd
 GT_BOOTSTRAP="127.0.0.1:<dht-port>" git clone gittorrent://<user-key> <repo>
 ```
 

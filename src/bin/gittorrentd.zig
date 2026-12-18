@@ -11,9 +11,15 @@
 //!   GT_DHT_PORT      UDP listen port (default: ephemeral)
 //!   GT_PEER_PORT     TCP peer-wire port (default: ephemeral)
 //!   GT_REANNOUNCE_MS  rescan + DHT re-announce cadence (default 900000; 0 off)
+//!   GT_ACTOR_KEY_FILE 32-byte Hubnot actor ed25519 seed (MUST already
+//!                      exist: it is the actor's own key, never minted
+//!                      here). When set, the profile is also published
+//!                      actor-keyed: its root sits at sha1(actor public
+//!                      key), discoverable from the actor's pubkey alone
 //!
-//! On startup it prints two discovery lines for operators/scripts:
-//!   `dht-port <n>`, `user-key <40 hex>`, and `peer-port <n>`
+//! On startup it prints discovery lines for operators/scripts:
+//!   `dht-port <n>`, `user-key <40 hex>`, `actor-key <40 hex>` (when
+//!   GT_ACTOR_KEY_FILE is set), and `peer-port <n>`
 
 const std = @import("std");
 const Io = std.Io;
@@ -64,6 +70,33 @@ pub fn main(init: std.process.Init) !void {
     const identity = try alloc.create(bep44.Identity);
     identity.* = .{ .master_seed = seed };
 
+    // Actor identity: never minted. The file is externally owned (a
+    // Hubnot actor's raw ed25519 seed); a random one would announce
+    // possession under a nobody's identity, which is worse than
+    // refusing to start.
+    var actor: ?*const bep44.ActorProfile = null;
+    if (map.get("GT_ACTOR_KEY_FILE")) |actor_path| {
+        const f = fs.openFile(io, actor_path, .{ .mode = .read_only }) catch |err| switch (err) {
+            error.FileNotFound => {
+                Io.File.writeStreamingAll(
+                    Io.File.stderr(),
+                    io,
+                    "gt: GT_ACTOR_KEY_FILE does not exist; the actor key is never minted here\n",
+                ) catch {};
+                return error.BadActorKeyFile;
+            },
+            else => return err,
+        };
+        defer f.close(io);
+        var rbuf: [64]u8 = undefined;
+        var r = f.reader(io, &rbuf);
+        const got = r.interface.take(32) catch return error.BadActorKeyFile;
+        if (got.len != 32) return error.BadActorKeyFile;
+        const actor_profile = try alloc.create(bep44.ActorProfile);
+        actor_profile.* = .{ .actor_seed = got[0..32].* };
+        actor = actor_profile;
+    }
+
     const seq_store = try alloc.create(profile_mod.SeqStore);
     seq_store.* = profile_mod.SeqStore.init(alloc, io, opt_state);
     try seq_store.load();
@@ -79,6 +112,7 @@ pub fn main(init: std.process.Init) !void {
         .identity = identity,
         .seq_store = seq_store,
         .pack_cache_dir = opt_pack_cache,
+        .actor = actor,
     });
     try d.dht.start();
     if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);
@@ -101,6 +135,9 @@ pub fn main(init: std.process.Init) !void {
     const hex = d.root_key_hex;
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: dht-port {d}\n", .{dht_port}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{hex}));
+    if (d.actor_published) {
+        try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: actor-key {s}\n", .{d.actor_key_hex}));
+    }
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: peer-port {d}\n", .{daemon_mod.ownPeerPortOf(&d)}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: serving\n", .{}));
     // Periodic rescan + re-announce keeps long-lived repos and their

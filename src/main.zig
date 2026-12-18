@@ -35,6 +35,10 @@ const usage_text =
     \\                  projects; ordinary trackers stay ignorant)
     \\                  gt project publish <name> <head-sha> [--pack ref=xt]... [--vis v]
     \\                  gt project show <project-key> [--via host:port]
+    \\  actor           actor-keyed profile discovery (T1): an actor's
+    \\                  hubnot profile root is derivable from the actor's
+    \\                  public key alone
+    \\                  gt actor root <actor-public-key 64 hex>
     \\
     \\Magnet clones bootstrap via GT_BOOTSTRAP (or --via). A magnet with
     \\x.gt.u=<publisher key> is cross-verified against that publisher's
@@ -329,6 +333,51 @@ fn failUsage(io: std.Io, message: []const u8) noreturn {
     std.process.exit(2);
 }
 
+/// `gt actor root <64-hex actor public key>` — prints the 40-hex
+/// gittorrent profile root to use in `gittorrent://<root>/<repo>`:
+/// sha1 of the actor's public key. No DHT contact, no secret, no
+/// network: the whole point of actor-keyed discovery is that this
+/// location is computed by anyone who can name the actor.
+fn actorMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const io = init.io;
+    const stdout = std.Io.File.stdout();
+
+    const form = args.next() orelse failUsage(io, "usage: gt actor root <actor-public-key 64 hex>\n       (form: 'root')");
+    if (!std.mem.eql(u8, form, "root")) {
+        failUsage(io, "gt actor form must be 'root'");
+    }
+    const hex_arg = args.next() orelse failUsage(io, "usage: gt actor root <actor-public-key 64 hex>");
+    if (hex_arg.len != 64) failUsage(io, "actor public key must be 64 hex characters");
+    var pubkey: [32]u8 = undefined;
+    for (hex_arg, 0..) |c, i| {
+        const nibble: u8 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => @as(u8, c - 'a') + 10,
+            'A'...'F' => @as(u8, c - 'A') + 10,
+            else => failUsage(io, "actor public key must be 64 hex characters"),
+        };
+        if (i % 2 == 0) {
+            pubkey[i / 2] = nibble << 4;
+        } else {
+            pubkey[i / 2] |= nibble;
+        }
+    }
+    const root = bep44.actorRootItemKey(&pubkey);
+    var hex_out: [40]u8 = undefined;
+    hex_encode40(&hex_out, &root);
+    emit(io, stdout, &hex_out);
+    emit(io, stdout, "\n");
+}
+
+fn hex_encode40(out: *[40]u8, bytes: *const [20]u8) void {
+    const digits = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        out[2 * i] = digits[bytes[i] >> 4];
+        out[2 * i + 1] = digits[bytes[i] & 0x0f];
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -358,6 +407,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "project")) {
         return projectMain(init, &args);
+    }
+    if (std.mem.eql(u8, cmd, "actor")) {
+        return actorMain(init, &args);
     }
 
     if (std.mem.eql(u8, cmd, "daemon") or std.mem.eql(u8, cmd, "fetch")) {

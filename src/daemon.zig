@@ -42,6 +42,13 @@ pub const Options = struct {
     /// files `gt-<sha40>.pack`). Default sits next to the sequence
     /// store, in the daemon's working directory.
     pack_cache_dir: []const u8 = ".gt-packs",
+    /// Optional Hubnot actor identity (raw ed25519 seed): the same
+    /// profile is ALSO published under the actor key itself, so its
+    /// root sits at sha1(actor public key) and consumers holding only
+    /// the actor's public key can discover every listed repo (T1,
+    /// docs/HUBNOT-INTEGRATION.md). Costs one extra shard-chain
+    /// publication per scan. Null keeps the artifact/user key only.
+    actor: ?*const bep44.ActorProfile = null,
 };
 
 pub const Repo = struct {
@@ -78,6 +85,9 @@ pub const Daemon = struct {
     serve_threads: std.ArrayList(std.Thread) = .empty,
     active_serves: std.atomic.Value(u32) = .init(0),
     root_key_hex: [40]u8 = undefined,
+    /// Actor-keyed profile root (only meaningful with `actor` set).
+    actor_key_hex: [40]u8 = undefined,
+    actor_published: bool = false,
     running: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
     started: bool = false,
@@ -318,6 +328,23 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
         // fetcher resolves them via our `get`); remember the root key
         // for the operator banner.
         hex.encodeBytes20(&d.root_key_hex, &result.root_key);
+
+        // The actor-keyed publication mirrors the same repos under the
+        // actor identity. Best-effort: a failure (DHT hiccup, seq
+        // conflict) must not take down the artifact profile, but it is
+        // operator-visible so a silent discovery gap is impossible.
+        if (d.opts.actor) |actor| actor_pub: {
+            const actor_result = profile_mod.publishProfile(&d.dht, actor, d.alloc, profile_repos.items, &seqNext, @ptrCast(d.opts.seq_store), &seqRecord) catch |e| {
+                var eb: [128]u8 = undefined;
+                const warning = std.fmt.bufPrint(&eb, "gt: actor profile publish failed: {any}\n", .{e}) catch "gt: actor profile publish failed\n";
+                Io.File.writeStreamingAll(Io.File.stderr(), d.io, warning) catch {};
+                break :actor_pub;
+            };
+            defer d.alloc.free(actor_result.shard_keys);
+            defer d.alloc.free(actor_result.seqs);
+            hex.encodeBytes20(&d.actor_key_hex, &actor_result.root_key);
+            d.actor_published = true;
+        }
     }
     return announced_n;
 }
