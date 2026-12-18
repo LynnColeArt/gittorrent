@@ -221,6 +221,10 @@ pub const Conn = struct {
     /// The remote's locally-assigned id for `ut_gittorrent`, set after
     /// the BEP 10 exchange (0 until then).
     their_gittorrent_id: u8 = 0,
+    /// BEP 9: our local id for ut_metadata, and the peer's advertised
+    /// id for it (0 = peer advertised nothing).
+    our_ut_metadata_id: u8 = 2,
+    their_ut_metadata_id: u8 = 0,
     /// Our locally-assigned id for `ut_gittorrent` (constant).
     our_gittorrent_id: u8 = 1,
     closed: bool = false,
@@ -387,6 +391,7 @@ pub const Conn = struct {
 
             const m_dict: bencode.Value = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
                 .{ .key = @constCast("ut_gittorrent"), .val = .{ .int = self.our_gittorrent_id } },
+                .{ .key = @constCast("ut_metadata"), .val = .{ .int = self.our_ut_metadata_id } },
             }) };
             const v_str = try arena.dupe(u8, self.cfg.client_name);
             const dict: bencode.Value = .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
@@ -418,10 +423,19 @@ pub const Conn = struct {
 
             const dict = bencode.decode(arena, f.payload[1..]) catch return error.HandshakeMalformed;
             const m = dictGet(dict, "m") orelse return error.NotSupported;
-            const their_id_val = dictGet(m, "ut_gittorrent") orelse return error.NotSupported;
-            if (their_id_val != .int) return error.NotSupported;
-            const their_id = std.math.cast(u8, their_id_val.int) orelse return error.NotSupported;
-            self.their_gittorrent_id = their_id;
+            // Both extensions are optional now: plain BitTorrent
+            // clients advertise neither, and they must be able to
+            // complete our magnets (ut_metadata -> pieces).
+            if (dictGet(m, "ut_gittorrent")) |their_id_val| {
+                if (their_id_val == .int) {
+                    self.their_gittorrent_id = std.math.cast(u8, their_id_val.int) orelse 0;
+                }
+            }
+            if (dictGet(m, "ut_metadata")) |their_um_val| {
+                if (their_um_val == .int) {
+                    self.their_ut_metadata_id = std.math.cast(u8, their_um_val.int) orelse 0;
+                }
+            }
         }
     }
 
@@ -1137,13 +1151,28 @@ pub fn serveTorrentConn(
     };
 
     // Keep the connection simple: one unchoke after the handshake (we
-    // are never choked ourselves; send unchoke proactively).
+    // are never choked ourselves; send unchoke proactively), plus a
+    // full bitfield so standards-conforming clients know immediately
+    // that we are a seed. Our own fetcher ignores id 5.
     {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(arena_state.allocator());
         try appendUnchoke(arena_state.allocator(), &out);
+        try appendBitfield(arena_state.allocator(), &out, grid.n_pieces);
         try self.writeAll(out.items);
     }
+
+    // BEP 9 metadata blob, built once per connection: a magnet-only
+    // client needs {"info": <info dict>} as the metadata payload for
+    // ut_metadata requests.
+    var blob_arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer blob_arena.deinit();
+    const meta_blob: []const u8 = blk: {
+        const env: bencode.Value = .{ .dict = try blob_arena.allocator().dupe(bencode.KV, &[_]bencode.KV{
+            .{ .key = @constCast("info"), .val = .{ .str = try blob_arena.allocator().dupe(u8, pack.info_bencoded) } },
+        }) };
+        break :blk try bencode.encode(blob_arena.allocator(), env, false);
+    };
 
     while (true) {
         const frame = self.readFrame(arena_state.allocator(), self.cfg.msg_timeout_ms) catch |err| switch (err) {
@@ -1154,6 +1183,65 @@ pub fn serveTorrentConn(
         switch (f.msg_id) {
             ext_msg_id => {
                 if (f.payload.len == 0) continue;
+                // BEP 9 ut_metadata: requests are bencode dicts
+                // {msg_type:0, piece:N}; we answer with
+                // {msg_type:1, piece:N, total_size:T} + the chunk
+                // appended after the dict, or {msg_type:2, piece:N}
+                // when the piece is out of range. Their frames carry
+                // their advertised id, per the BEP 10 convention used
+                // throughout this file.
+                if (self.their_ut_metadata_id != 0 and f.payload[0] == self.their_ut_metadata_id) {
+                    const d = arena_state.allocator();
+                    const um = bencode.decode(d, f.payload[1..]) catch {
+                        _ = arena_state.reset(.retain_capacity);
+                        continue;
+                    };
+                    const mt = dictGet(um, "msg_type") orelse {
+                        _ = arena_state.reset(.retain_capacity);
+                        continue;
+                    };
+                    const piece = dictGet(um, "piece") orelse {
+                        _ = arena_state.reset(.retain_capacity);
+                        continue;
+                    };
+                    if (mt != .int or piece != .int or mt.int != 0) {
+                        _ = arena_state.reset(.retain_capacity);
+                        continue;
+                    }
+                    // Arena-owned, deliberately no deinit: the frame
+                    // arena resets wholesale between iterations, after
+                    // the bytes are on the wire.
+                    var reply: std.ArrayList(u8) = .empty;
+                    try reply.append(d, self.our_ut_metadata_id);
+                    const offset = std.math.cast(usize, piece.int) orelse {
+                        _ = arena_state.reset(.retain_capacity);
+                        continue;
+                    };
+                    if (offset * 16 * 1024 >= meta_blob.len) {
+                        const reject: bencode.Value = .{ .dict = try d.dupe(bencode.KV, &[_]bencode.KV{
+                            .{ .key = @constCast("msg_type"), .val = .{ .int = 2 } },
+                            .{ .key = @constCast("piece"), .val = piece },
+                        }) };
+                        const bytes = try bencode.encode(d, reject, false);
+                        try reply.appendSlice(d, bytes);
+                        try self.sendFrame(d, ext_msg_id, reply.items);
+                        _ = arena_state.reset(.retain_capacity);
+                        continue;
+                    }
+                    const begin = offset * 16 * 1024;
+                    const end = @min(begin + 16 * 1024, meta_blob.len);
+                    const data_reply: bencode.Value = .{ .dict = try d.dupe(bencode.KV, &[_]bencode.KV{
+                        .{ .key = @constCast("msg_type"), .val = .{ .int = 1 } },
+                        .{ .key = @constCast("piece"), .val = piece },
+                        .{ .key = @constCast("total_size"), .val = .{ .int = @intCast(meta_blob.len) } },
+                    }) };
+                    const bytes = try bencode.encode(d, data_reply, false);
+                    try reply.appendSlice(d, bytes);
+                    try reply.appendSlice(d, meta_blob[begin..end]);
+                    try self.sendFrame(d, ext_msg_id, reply.items);
+                    _ = arena_state.reset(.retain_capacity);
+                    continue;
+                }
                 if (f.payload[0] != self.their_gittorrent_id) continue;
                 // Decode and answer in a private arena: resetting the
                 // frame arena here would free `f`'s payload while we are
@@ -1459,4 +1547,138 @@ test "pack torrent: every requested piece is served from its own index" {
     }
 
     try testing.expectEqualSlices(u8, pack, received);
+}
+
+test "ut_metadata: a magnet-only client fetches the metainfo (BEP 9)" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    // Small pack; its metadata blob fits one 16 KiB piece.
+    const pack = [_]u8{0x11} ** 128;
+    var meta = try metainfo.build(alloc, "test.pack", &pack, pack_piece_len);
+    defer meta.free(alloc);
+
+    var src = TorrentTestSrc{ .bytes = &pack, .info_bencoded = meta.info_bencoded };
+    const pack_ih = meta.infohash;
+
+    var addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var server = try net.IpAddress.listen(&addr, io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port: u16 = switch (server.socket.address) {
+        .ip4 => |ip4| ip4.port,
+        .ip6 => return error.AddressFamilyUnsupported,
+    };
+
+    var serve_result: ?ConnError = null;
+    const server_thread = try std.Thread.spawn(.{}, acceptServeTorrent, .{ io, alloc, &server, pack_ih, &src, &serve_result });
+
+    var conn = Conn.dial(alloc, io, .{ .msg_timeout_ms = 5_000 }, .{ .ip = .{ 127, 0, 0, 1 }, .port = port }, pack_ih) catch |e| {
+        server_thread.join();
+        return e;
+    };
+    defer conn.close();
+
+    // The server advertised ut_metadata under its local id (2 by
+    // default); as a client we send requests under our own local id
+    // and match replies against what the server advertised.
+    var frame_arena = std.heap.ArenaAllocator.init(alloc);
+    defer frame_arena.deinit();
+
+    // The metadata blob the server must serve: {"info": <info dict>}.
+    var exp_arena = std.heap.ArenaAllocator.init(alloc);
+    defer exp_arena.deinit();
+    const expected_blob = blk: {
+        const env: bencode.Value = .{ .dict = try exp_arena.allocator().dupe(bencode.KV, &[_]bencode.KV{
+            .{ .key = @constCast("info"), .val = .{ .str = try exp_arena.allocator().dupe(u8, meta.info_bencoded) } },
+        }) };
+        break :blk try bencode.encode(exp_arena.allocator(), env, false);
+    };
+
+    // request piece 0 under our own advertised id
+    var ra = frame_arena.allocator();
+    const um: bencode.Value = .{ .dict = try ra.dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = @constCast("msg_type"), .val = .{ .int = 0 } },
+        .{ .key = @constCast("piece"), .val = .{ .int = 0 } },
+    }) };
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(alloc);
+    try payload.append(alloc, 2); // our local ut_metadata id (advertised)
+    const um_bytes = try bencode.encode(alloc, um, false);
+    defer alloc.free(um_bytes);
+    try payload.appendSlice(alloc, um_bytes);
+    try conn.sendFrame(alloc, ext_msg_id, payload.items);
+
+    // Read frames until the ut_metadata data reply. Unchoke (1) and the
+    // full bitfield (5) may arrive first; both are expected now.
+    var saw_choke_side = false;
+    var saw_bitfield = false;
+    var verified = false;
+    var guard: usize = 0;
+    while (!verified) : (guard += 1) {
+        if (guard > 16) return error.TestUnexpectedResult;
+        var frame_arena2 = std.heap.ArenaAllocator.init(alloc);
+        defer frame_arena2.deinit();
+        const frame = try conn.readFrame(frame_arena2.allocator(), 5_000);
+        const f = frame orelse continue;
+        switch (f.msg_id) {
+            1 => saw_choke_side = true, // unchoke
+            5 => saw_bitfield = true,
+            ext_msg_id => {
+                if (f.payload.len == 0 or f.payload[0] != 2) continue;
+                // data reply: [id][bencode dict][chunk appended]. The
+                // chunk is the payload tail; the dict is the head.
+                const dict_end = f.payload.len - @min(@as(usize, 16 * 1024), expected_blob.len);
+                const dict = bencode.decode(frame_arena2.allocator(), f.payload[1..dict_end]) catch continue;
+                const mt = dictGet(dict, "msg_type") orelse continue;
+                try testing.expect(mt == .int and mt.int == 1);
+                const ts = dictGet(dict, "total_size") orelse continue;
+                try testing.expect(ts == .int and ts.int == @as(i64, @intCast(expected_blob.len)));
+                const chunk = f.payload[dict_end..];
+                const expect_chunk = expected_blob[0..chunk.len];
+                try testing.expectEqualSlices(u8, expect_chunk, chunk);
+                verified = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_choke_side);
+    try testing.expect(saw_bitfield);
+    try testing.expect(verified);
+
+    // An out-of-range piece must draw BEP 9's reject (msg_type 2).
+    var payload2: std.ArrayList(u8) = .empty;
+    defer payload2.deinit(alloc);
+    const um2: bencode.Value = .{ .dict = try frame_arena.allocator().dupe(bencode.KV, &[_]bencode.KV{
+        .{ .key = @constCast("msg_type"), .val = .{ .int = 0 } },
+        .{ .key = @constCast("piece"), .val = .{ .int = 9999 } },
+    }) };
+    try payload2.append(alloc, 2);
+    const um2_bytes = try bencode.encode(alloc, um2, false);
+    defer alloc.free(um2_bytes);
+    try payload2.appendSlice(alloc, um2_bytes);
+    try conn.sendFrame(alloc, ext_msg_id, payload2.items);
+
+    var got_reject = false;
+    guard = 0;
+    while (!got_reject) : (guard += 1) {
+        if (guard > 16) break;
+        var frame_arena2 = std.heap.ArenaAllocator.init(alloc);
+        defer frame_arena2.deinit();
+        const frame = try conn.readFrame(frame_arena2.allocator(), 5_000);
+        const f = frame orelse continue;
+        if (f.msg_id != ext_msg_id) continue;
+        if (f.payload.len == 0 or f.payload[0] != 2) continue;
+        const dict = bencode.decode(frame_arena2.allocator(), f.payload[1..]) catch continue;
+        const mt = dictGet(dict, "msg_type") orelse continue;
+        if (mt == .int and mt.int == 2) got_reject = true;
+    }
+    try testing.expect(got_reject);
+
+    // End of service: the seeder must observe EOF, not its own frame
+    // timeout -- close BEFORE joining, exactly like the M3 test.
+    conn.close();
+    server_thread.join();
+    if (serve_result) |e| {
+        if (e != error.Closed) return e;
+    }
 }
