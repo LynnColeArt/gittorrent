@@ -89,6 +89,17 @@ pub const Config = struct {
     rpc_poll_ms: u64 = 8,
     /// Concurrent outbound queries per iterative lookup round.
     lookup_alpha: usize = 3,
+    /// Maintenance sweep interval: nodes silent for this long get
+    /// probed (non-blocking, from the receive loop), and nodes that do
+    /// not answer their probe are evicted. Keeps an answering node's
+    /// table from advertising dead peers forever — the answering side
+    /// runs no lookups, so eviction-by-query can never fire there.
+    maintenance_interval_ms: u64 = 15_000,
+    /// How long a liveness probe may remain unanswered before the node
+    /// is evicted.
+    maintenance_probe_timeout_ms: u64 = 5_000,
+    /// Probe cap per sweep cycle.
+    maintenance_max_probes: usize = 8,
     /// Hard cap on iterative lookup rounds.
     lookup_max_rounds: usize = 8,
     /// Routing table capacity; eviction replaces the stalest entry.
@@ -155,6 +166,9 @@ pub const Candidate = struct {
     token: Token = undefined,
     has_token: bool = false,
     queried: bool = false,
+    /// Queried ahead of distance order in the fetch fast path: the
+    /// node we bootstrapped from is the one whose liveness we know.
+    priority: bool = false,
 };
 
 const ParsedNode = struct {
@@ -201,6 +215,12 @@ pub const Dht = struct {
 
     mu: Io.Mutex = .init,
     table: std.ArrayList(RemoteNode) = .empty,
+    /// The addresses this node bootstrapped from. In the fetch fast
+    /// path they are queried first: known-reachable moments ago.
+    bootstrap_addrs: std.ArrayList(Addr) = .empty,
+    /// Outstanding liveness probes from the maintenance sweep.
+    probes: std.ArrayList(Probe) = .empty,
+    last_maintenance_ms: i64 = 0,
     peers: std.AutoHashMapUnmanaged(NodeId, std.ArrayList(PeerEntry)) = .empty,
     pending: std.AutoHashMapUnmanaged(u16, *Pending) = .empty,
     mutable: std.AutoHashMapUnmanaged(NodeId, StoredMutable) = .empty,
@@ -239,6 +259,9 @@ pub const Dht = struct {
         self.socket.close(self.io);
         self.mu.lockUncancelable(self.io);
         self.table.deinit(self.alloc);
+        self.bootstrap_addrs.deinit(self.alloc);
+        for (self.probes.items) |*pr| self.rpcDrop(pr.ticket);
+        self.probes.deinit(self.alloc);
         var it = self.peers.iterator();
         while (it.next()) |e| e.value_ptr.deinit(self.alloc);
         self.peers.deinit(self.alloc);
@@ -274,6 +297,97 @@ pub const Dht = struct {
     // Receive loop / server side
     // ------------------------------------------------------------------
 
+    /// Number of routing-table entries (tests and diagnostics).
+    pub fn tableSize(self: *Dht) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.table.items.len;
+    }
+
+    /// Non-blocking maintenance, called from the receive loop. Reaps
+    /// finished probes, evicts nodes whose probe timed out, and sends
+    /// new probes for nodes that have been silent for a full interval.
+    /// Never awaits: the receive thread must keep draining the socket.
+    fn maybeMaintenance(self: *Dht) void {
+        const now = nowMs(self.io);
+        var i: usize = 0;
+        while (i < self.probes.items.len) {
+            const pr = self.probes.items[i];
+            self.mu.lockUncancelable(self.io);
+            const done = pr.ticket.entry.done.load(.acquire);
+            const raw_len = pr.ticket.entry.raw_len;
+            self.mu.unlock(self.io);
+            if (done) {
+                // Alive: refresh the table entry's id/last_seen. A
+                // malformed reply still counts as contact.
+                self.mu.lockUncancelable(self.io);
+                const raw_copy = self.alloc.dupe(u8, pr.ticket.entry.raw[0..raw_len]) catch {
+                    self.mu.unlock(self.io);
+                    self.rpcDrop(pr.ticket);
+                    _ = self.probes.swapRemove(i);
+                    continue;
+                };
+                self.mu.unlock(self.io);
+                if (bencode.decode(self.alloc, raw_copy)) |v| {
+                    self.alloc.free(raw_copy);
+                    const r = dictGet(v, "r");
+                    if (r) |rv| {
+                        if (nodeIdOf(rv)) |their_id| {
+                            self.insertNode(.{ .id = their_id, .addr = pr.addr, .last_seen_ms = now });
+                        } else |_| {}
+                    }
+                } else |_| {
+                    self.alloc.free(raw_copy);
+                }
+                self.rpcDrop(pr.ticket);
+                _ = self.probes.swapRemove(i);
+                continue;
+            }
+            if (now - pr.sent_ms >= @as(i64, @intCast(self.cfg.maintenance_probe_timeout_ms))) {
+                self.evictNode(pr.addr);
+                self.rpcDrop(pr.ticket);
+                _ = self.probes.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+
+        if (now - self.last_maintenance_ms < @as(i64, @intCast(self.cfg.maintenance_interval_ms))) return;
+        self.last_maintenance_ms = now;
+        const cutoff = now - @as(i64, @intCast(self.cfg.maintenance_interval_ms));
+        self.mu.lockUncancelable(self.io);
+        var stale: std.ArrayList(RemoteNode) = .empty;
+        defer stale.deinit(self.alloc);
+        for (self.table.items) |n| {
+            if (self.probes.items.len >= self.cfg.maintenance_max_probes) break;
+            if (n.last_seen_ms >= cutoff) continue;
+            var already = false;
+            for (self.probes.items) |pr| {
+                if (pr.addr.eql(n.addr)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already) continue;
+            stale.append(self.alloc, n) catch break;
+        }
+        self.mu.unlock(self.io);
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        for (stale.items) |n| {
+            if (self.probes.items.len >= self.cfg.maintenance_max_probes) break;
+            const args = pingArgs(arena, self.id) catch break;
+            const ticket = self.rpcSend(arena, n.addr, "ping", args) catch continue;
+            // arena-backed args are fine: rpcSend copies into its send
+            // buffer before returning.
+            self.probes.append(self.alloc, .{ .addr = n.addr, .ticket = ticket, .sent_ms = now }) catch {
+                self.rpcDrop(ticket);
+                break;
+            };
+        }
+    }
+
     fn recvLoop(self: *Dht) void {
         var buf: [Pending.max_packet]u8 = undefined;
         const drain: Io.Timeout = .{ .duration = .{
@@ -281,6 +395,7 @@ pub const Dht = struct {
             .clock = .awake,
         } };
         while (self.running.load(.acquire)) {
+            self.maybeMaintenance();
             const msg = self.socket.receiveTimeout(self.io, &buf, drain) catch |err| switch (err) {
                 error.Timeout => continue,
                 else => {
@@ -488,6 +603,15 @@ pub const Dht = struct {
         return .{ .key = key, .entry = entry };
     }
 
+    /// One outstanding liveness probe from the maintenance sweep. Fire-
+    /// and-forget from the receive thread: replies flip the pending
+    /// entry's done flag (as any reply does); a later sweep reaps it.
+    const Probe = struct {
+        addr: Addr,
+        ticket: RpcTicket,
+        sent_ms: i64,
+    };
+
     /// Releases a ticket without consuming a reply (abandoned batch
     /// members, send/await failures).
     fn rpcDrop(self: *Dht, ticket: RpcTicket) void {
@@ -529,6 +653,32 @@ pub const Dht = struct {
         if (std.mem.eql(u8, y, "e")) return error.InvalidResponse;
         if (!std.mem.eql(u8, y, "r")) return error.InvalidResponse;
         return dictGet(v, "r") orelse error.InvalidResponse;
+    }
+
+    /// Waits for the FIRST completion among `tickets` (bounded by an
+    /// absolute deadline shared by the batch). Returns that ticket's
+    /// index in `tickets`. The reply bytes are not consumed here; the
+    /// caller dupes them from the entry and drops the ticket when
+    /// finished with it. A slow or dead candidate therefore never
+    /// stalls a faster answer.
+    fn rpcAwaitAny(
+        self: *Dht,
+        tickets: []const RpcTicket,
+        deadline_ms: i64,
+    ) RpcError!usize {
+        while (true) {
+            for (tickets, 0..) |t, i| {
+                self.mu.lockUncancelable(self.io);
+                const done = t.entry.done.load(.acquire);
+                self.mu.unlock(self.io);
+                if (done) return i;
+            }
+            if (nowMs(self.io) >= deadline_ms) return error.Timeout;
+            self.io.sleep(
+                .{ .nanoseconds = @as(i96, @intCast(self.cfg.rpc_poll_ms)) * std.time.ns_per_ms },
+                .awake,
+            ) catch {};
+        }
     }
 
     /// One KRPC exchange, bounded by `timeout_ms`. On success returns
@@ -574,6 +724,11 @@ pub const Dht = struct {
     }
 
     pub fn bootstrap(self: *Dht, addrs: []const Addr) RpcError!usize {
+        self.mu.lockUncancelable(self.io);
+        for (addrs) |addr| {
+            self.bootstrap_addrs.append(self.alloc, addr) catch {};
+        }
+        self.mu.unlock(self.io);
         var ok: usize = 0;
         for (addrs) |addr| {
             self.ping(addr) catch continue;
@@ -619,6 +774,30 @@ pub const Dht = struct {
                 try addCandidate(arena, &cands, &cand_idx, node.addr, node.id, self.self_addr);
             }
         }
+        // In the fetch fast path the bootstrap node(s) go first: they
+        // are the one node whose liveness this fetcher directly knows
+        // (it just talked to them), and in the common clone the seeder
+        // *is* the bootstrap. The priority flag outranks the distance
+        // sort only for stop_on_values lookups.
+        if (stop_on_values) {
+            self.mu.lockUncancelable(self.io);
+            const addrs = try arena.dupe(Addr, self.bootstrap_addrs.items);
+            self.mu.unlock(self.io);
+            for (addrs) |addr| {
+                const before = cands.items.len;
+                try addCandidate(arena, &cands, &cand_idx, addr, self.id, self.self_addr);
+                if (cands.items.len > before) {
+                    cands.items[cands.items.len - 1].priority = true;
+                } else {
+                    for (cands.items) |*c| {
+                        if (c.addr.eql(addr)) {
+                            c.priority = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         var round: usize = 0;
         while (round < self.cfg.lookup_max_rounds) : (round += 1) {
@@ -633,9 +812,12 @@ pub const Dht = struct {
             const batch = @min(self.cfg.lookup_alpha, ids.items.len);
 
             // Send the whole batch, then wait on all of it together.
+            // `open` (candidate index) and `tickets` stay index-aligned.
             const OpenQuery = struct { cand: usize, ticket: RpcTicket };
             var open: std.ArrayList(OpenQuery) = .empty;
             defer open.deinit(arena);
+            var tickets: std.ArrayList(RpcTicket) = .empty;
+            defer tickets.deinit(arena);
             for (ids.items[0..batch]) |i| {
                 cands.items[i].queried = true;
                 const args = try getPeersArgs(arena, self.id, infohash);
@@ -647,27 +829,60 @@ pub const Dht = struct {
                     continue;
                 };
                 try open.append(arena, .{ .cand = i, .ticket = ticket });
+                try tickets.append(arena, ticket);
             }
             const batch_deadline = nowMs(self.io) + @as(i64, @intCast(self.cfg.rpc_timeout_ms));
+            // Distinguish "we stopped early because we got what we
+            // came for" (leftovers are healthy, merely slow) from "the
+            // batch deadline expired" (leftovers proved unreachable
+            // right now and may be evicted).
+            var batch_timed_out = false;
 
-            for (open.items) |*o| {
-                const resp = self.rpcAwait(arena, o.ticket, batch_deadline) catch |e| {
-                    if (e == error.Timeout) self.evictNode(cands.items[o.cand].addr);
+            // Drain the batch by completion order, not send order: the
+            // first node to answer stops the walk (or feeds it), while
+            // unanswered candidates are dropped without waiting out
+            // their timeouts. Every code path below must drop its
+            // ticket before `continue`; replies are consumed as a copy
+            // because decode aliases the copy, never the entry.
+            while (open.items.len > 0) {
+                if (stop_on_values and peers.items.len > 0) break;
+                const done_i = self.rpcAwaitAny(tickets.items, batch_deadline) catch {
+                    // Shared batch deadline expired with candidates
+                    // still unanswered: they proved unreachable right
+                    // now. Evict so the next fresh lookup does not
+                    // inherit this table's poison.
+                    batch_timed_out = true;
+                    break;
+                };
+                const o = open.items[done_i];
+                _ = open.swapRemove(done_i);
+                _ = tickets.swapRemove(done_i);
+
+                self.mu.lockUncancelable(self.io);
+                const raw_len = o.ticket.entry.raw_len;
+                self.mu.unlock(self.io);
+                const raw_copy = arena.dupe(u8, o.ticket.entry.raw[0..raw_len]) catch {
+                    self.rpcDrop(o.ticket);
                     continue;
                 };
-                if (stop_on_values and peers.items.len > 0) {
-                    // A peer was already found; stop waiting on the rest
-                    // of the batch (their tickets are dropped by defer).
-                    break;
-                }
+                self.rpcDrop(o.ticket);
+
+                const r: ?bencode.Value = blk: {
+                    const v = bencode.decode(arena, raw_copy) catch break :blk null;
+                    const y = dictStr(v, "y") orelse break :blk null;
+                    if (!std.mem.eql(u8, y, "r")) break :blk null;
+                    break :blk dictGet(v, "r");
+                };
+                const resp = r orelse continue; // malformed reply: skip the reply, keep the node
+
                 const their_id = nodeIdOf(resp) catch continue;
 
                 cands.items[o.cand].id = their_id;
                 self.insertNode(.{ .id = their_id, .addr = cands.items[o.cand].addr, .last_seen_ms = nowMs(self.io) });
 
-                if (dictStr(resp, "token")) |tok| {
-                    if (tok.len == token_len) {
-                        cands.items[o.cand].token = tok[0..token_len].*;
+                if (dictGet(resp, "token")) |tok| {
+                    if (tok == .str and tok.str.len == token_len) {
+                        cands.items[o.cand].token = tok.str[0..token_len].*;
                         cands.items[o.cand].has_token = true;
                     }
                 }
@@ -695,6 +910,10 @@ pub const Dht = struct {
                         }
                     }
                 }
+            }
+            for (open.items) |o| {
+                if (batch_timed_out) self.evictNode(cands.items[o.cand].addr);
+                self.rpcDrop(o.ticket);
             }
             if (stop_on_values and peers.items.len > 0) break;
         }
@@ -1197,8 +1416,15 @@ pub const Dht = struct {
             }
         }
 
+        // Stop the walk as soon as a verified value is in hand: the
+        // fetcher wants an item, not full convergence. Continuing only
+        // buys rounds against whatever nodes the responses advertise —
+        // on a long-lived daemon that table contains dead helper
+        // sockets, and this walk paid their serial 2 s timeouts with
+        // zero benefit. Matches upstream's client, which stops at the
+        // first verified match.
         var round: usize = 0;
-        while (round < self.cfg.lookup_max_rounds) : (round += 1) {
+        while (round < self.cfg.lookup_max_rounds and best == null) : (round += 1) {
             if (candidates.items.len == 0) break;
             const batch = @min(self.cfg.lookup_alpha, candidates.items.len);
             const batch_addrs = try arena.dupe(Addr, candidates.items[0..batch]);
@@ -1358,6 +1584,9 @@ const CandCtx = struct {
 };
 
 fn candLess(ctx: *const CandCtx, x: usize, y: usize) bool {
+    const px = ctx.cands[x].priority;
+    const py = ctx.cands[y].priority;
+    if (px != py) return px;
     return distCmp(ctx.target, ctx.cands[x].id, ctx.cands[y].id) == .lt;
 }
 
@@ -1678,6 +1907,47 @@ test "token rotation and expiry" {
     const other = Addr{ .ip = .{ 127, 0, 0, 1 }, .port = 6882 };
     try testing.expect(!dht.verifyToken(other, &tok));
     try testing.expect(!dht.verifyToken(from, "bad-tok"));
+}
+
+test "maintenance sweep evicts a node that stops answering" {
+    const io = testing.io;
+    const cfg: Config = .{
+        .rpc_timeout_ms = 300,
+        .recv_drain_ms = 40,
+        .rpc_poll_ms = 4,
+        .maintenance_interval_ms = 200,
+        .maintenance_probe_timeout_ms = 300,
+    };
+    var node_a = try Dht.init(
+        testing.allocator,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        cfg,
+    );
+    defer node_a.deinit();
+    var node_b = try Dht.init(
+        testing.allocator,
+        io,
+        net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) },
+        cfg,
+    );
+    defer node_b.deinit();
+    try node_a.start();
+    try node_b.start();
+
+    // B's table learns A through the bootstrap ping.
+    const a_addr = Addr{ .ip = .{ 127, 0, 0, 1 }, .port = node_a.self_addr.port };
+    const boot = try node_b.bootstrap(&[_]Addr{a_addr});
+    try testing.expectEqual(@as(usize, 1), boot);
+    try testing.expectEqual(@as(usize, 1), node_b.tableSize());
+
+    // A goes silent; B's sweep probes it, gets nothing, and evicts it.
+    node_a.stop();
+    var waited: usize = 0;
+    while (node_b.tableSize() != 0 and waited < 80) : (waited += 1) {
+        io.sleep(.{ .nanoseconds = 20 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try testing.expectEqual(@as(usize, 0), node_b.tableSize());
 }
 
 test "two nodes: bootstrap, announce, getPeers" {
