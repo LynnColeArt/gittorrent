@@ -6,7 +6,7 @@
 
 A native Zig implementation of [cjb/GitTorrent](https://github.com/cjb/GitTorrent) — "the decentralization of GitHub."
 
-`zig build test` · 24 tests · `zig build e2e` · real `git clone gittorrent://…` · tagged [`v0.1.0`](../../releases/tag/v0.1.0)
+`zig build test` · 25 tests · `zig build e2e` · real `git clone gittorrent://…` · tagged [`v0.1.0`](../../releases/tag/v0.1.0)
 
 </div>
 
@@ -175,6 +175,7 @@ zig build release       # ReleaseFast binaries -> zig-out/release
 
 Baseline numbers (`docs/BENCHMARKS.md`): ReleaseFast `gittorrentd` ≈ 6.4 MB,
 startup-to-serving ≈ 25 ms, idle RSS ≈ 1.6 MB, 2 threads at idle.
+Head-to-head against the 2015 Node original: `docs/BENCHMARKS-UPSTREAM.md`.
 
 ## Serving a repository
 
@@ -202,7 +203,7 @@ keys, sealed payloads, recipient keyrings — is designed in
 [PLAN.md](docs/PLAN.md) — milestones with acceptance criteria ·
 [HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md) — feasibility research ·
 [TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md) — the universe of projects ·
-[BENCHMARKS.md](docs/BENCHMARKS.md) — baselines · [e2e.sh](e2e.sh) — the acceptance harness.
+[BENCHMARKS.md](docs/BENCHMARKS.md) — baselines · [BENCHMARKS-UPSTREAM.md](docs/BENCHMARKS-UPSTREAM.md) — vs the original · [e2e.sh](e2e.sh) — the acceptance harness.
 
 ## License
 

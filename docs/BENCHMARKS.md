@@ -39,3 +39,8 @@ Notes:
 Regression policy: any change that moves ReleaseFast binary size by
 more than ~5% or idle RSS by more than ~10% should be called out in
 the commit message.
+
+See also [BENCHMARKS-UPSTREAM.md](BENCHMARKS-UPSTREAM.md): the same
+machine against the upstream Node implementation, including the
+bench-only upstream patch and the port bugs the comparison caught
+(multi-piece pack fixes, TCP_NODELAY).
