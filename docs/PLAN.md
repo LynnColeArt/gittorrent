@@ -87,29 +87,31 @@ mapped to a disposition. Items land in the milestone that fits them.
   `docs/BENCHMARKS-UPSTREAM.md`; the bench suite had only ever exercised
   single-piece packs, so coverage was shallower than the green count
   suggested). Acceptance criteria, each measurable:
-  - *Large transfers:* 100 MB, 1 GB, and multi-GB pack clones complete;
-    per-size throughput and peak RSS recorded (extend
-    `tools/bench-vs-upstream.sh` with bigger scenarios). Daemon memory
-    at rest must not scale with pack size (the piece engine currently
-    holds the whole pack in memory — the storage path needs a revisit
-    before multi-GB is honest).
-  - *Pipelining:* the piece engine requests windows of pieces instead
-    of one-at-a-time. TCP_NODELAY only removed the ~40 ms loopback
-    stall; sequential round trips remain the dominant cost over any
-    real network. *Accept:* WAN-shaping benchmark shows the fat-clone
-    wall dominated by bandwidth, not RTT count.
-  - *Real network conditions:* latency, packet loss, bandwidth caps,
-    peers across machines; clone degrades gracefully instead of
+  - *Pipelining* — **partially landed same-day** (pieces fetch through
+    a 16-deep request window, loopback-neutral by measurement, WAN
+    relevant; DHT lookups run parallel batches drained by completion
+    order, evict timeout losers, stop-on-values/stop-on-first-value
+    for fetch walks, and answering nodes sweep their tables). Still
+    open: WAN-shaping benchmark showing the fat-clone wall dominated
+    by bandwidth, not RTT count.
+  - *Large transfers* — open: 100 MB, 1 GB, and multi-GB pack clones
+    complete; per-size throughput and peak RSS recorded (extend
+    `tools/bench-vs-upstream.sh` with bigger scenarios). The piece
+    engine currently holds the whole pack in memory on the seeder and
+    fetcher — the storage path needs a revisit before multi-GB is
+    honest.
+  - *Real network conditions* — open: latency, packet loss, bandwidth
+    caps, peers across machines; clone degrades gracefully instead of
     wedging.
-  - *Multi-peer downloads:* concurrent piece retrieval from more than
-    one seeder; seeder disappearance mid-transfer recovers or fails
-    cleanly; interrupted transfers do not corrupt the target repo
-    (`git index-pack --verify` gate stays).
-  - *Profile scaling:* thousands of repositories per profile; shard
-    traversal cost measured; concurrent republishes serialize through
-    the persisted-seq path; a stale or broken shard chain is rejected
-    without regressing state.
-  - *Visibility & security:* per the feasibility research in
+  - *Multi-peer downloads* — open: concurrent piece retrieval from
+    more than one seeder; seeder disappearance mid-transfer recovers
+    or fails cleanly; interrupted transfers do not corrupt the target
+    repo (`git index-pack --verify` gate stays).
+  - *Profile scaling* — open: thousands of repositories per profile;
+    shard traversal cost measured; concurrent republishes serialize
+    through the persisted-seq path; a stale or broken shard chain is
+    rejected without regressing state.
+  - *Visibility & security* — open; per the feasibility research in
     `docs/TRACKERS-AND-VISIBILITY.md` — authenticated discovery,
     encrypted transport, revocation, key rotation. Stays at the
     native-protocol layer; the compat layer keeps announce strict

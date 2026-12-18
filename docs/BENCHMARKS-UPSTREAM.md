@@ -133,6 +133,39 @@ process footprints above dwarf the disk numbers.
   pack layer (the piece engine speaks the shapes upstream's webtorrent
   expects).
 
+## Follow-up: repeat-serve behavior (M9 items that landed same-day)
+
+The first benchmark round measured only fresh daemons, which hid a
+real defect class: a long-lived daemon serving repeatedly degraded
+~+2 s per served clone (verified four-clone sweep on the pre-fix code:
+1065 -> 2285 -> 4287 -> 6285 ms) because dead helper sockets
+accumulated in the answering side's routing table and every fresh
+fetcher paid its rpc timeout against them — in the commit-SHA path's
+await order, and serially in the BEP 44 item walk.
+
+Landed the same day (`25230b2`, `f950bbe`, `85454fe`): parallel query
+batches processed by completion order, timeout eviction in every
+lookup walk, `stop_on_values` + bootstrap-first for the fetch path,
+stop-on-first-verified-value for the item walk (matching upstream's
+own client), pipelined piece windows, non-blocking liveness sweeps for
+answering nodes, and two fetch-path leak fixes.
+
+Measured behavior after (same machine, ReleaseFast, SHA- and
+content-verified per clone):
+
+| Serve pattern                                     | Wall (median) |
+| ------------------------------------------------- | ------------- |
+| cold daemon, fresh commit (benchmark shape)       | ~963-974 ms   |
+| same daemon, same commit (warm pack cache)        | ~268-273 ms   |
+
+The warm path skips `git pack-objects` (~670 ms of the cold wall)
+entirely, making a warm gittorrent clone ~3x faster than a plain
+loopback `git daemon` clone. The cold wall remains generation-bound;
+pipelining is loopback-neutral by measurement and pays off where round
+trips have latency. Remaining: larger-pack ceilings (daemon memory is
+still pack-sized), real-network shaping, multi-peer, profile scaling,
+and the visibility layer (PLAN.md M9).
+
 ## Notes and limits
 
 - Loopback only; single-seeder swarms; no NAT/WAN/multi-peer scenarios.

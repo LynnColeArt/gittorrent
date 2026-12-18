@@ -40,7 +40,13 @@ Regression policy: any change that moves ReleaseFast binary size by
 more than ~5% or idle RSS by more than ~10% should be called out in
 the commit message.
 
+Repeat-serve wall (same daemon, same commit, ReleaseFast, verified
+clones): ~974 ms cold, then ~270 ms per clone — the bounded pack cache
+skips `git pack-objects` (~670 ms of a cold serve) once a pack is
+known. Recorded in the cross-implementation notes (see below), which
+also document the repeat-serve degradation this path had and lost.
+
 See also [BENCHMARKS-UPSTREAM.md](BENCHMARKS-UPSTREAM.md): the same
 machine against the upstream Node implementation, including the
 bench-only upstream patch and the port bugs the comparison caught
-(multi-piece pack fixes, TCP_NODELAY).
+(multi-piece pack fixes, TCP_NODELAY, repeat-serve DHT hygiene).
