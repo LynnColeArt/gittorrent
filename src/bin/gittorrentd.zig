@@ -164,6 +164,10 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         .share_file = if (map.get("GT_SHARE_FILE")) |v| v else "",
     });
     try daemon_mod.attachPushPolicy(&d, push_keys);
+    // The banner's user key is the shard-0 item key of the configured identity,
+    // computable with no DHT contact, so a purely-private daemon (zero public
+    // repos) still prints a valid discovery line.
+    daemon_mod.encodeRootKeyFromIdentity(&d);
     try d.dht.start();
     if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);
     const announced_n = daemon_mod.scanAndAnnounce(&d) catch |e| {
@@ -176,6 +180,11 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         var ob: [64]u8 = undefined;
         const msg2 = std.fmt.bufPrint(&ob, "gt: repos {d}\n", .{announced_n}) catch "gt: repos ?\n";
         Io.File.writeStreamingAll(Io.File.stdout(), io, msg2) catch {};
+        const private_n = daemon_mod.privateCountOf(&d);
+        if (private_n > 0) {
+            const msg3 = std.fmt.bufPrint(&ob, "gt: private {d}\n", .{private_n}) catch "gt: private ?\n";
+            Io.File.writeStreamingAll(Io.File.stdout(), io, msg3) catch {};
+        }
     }
 
     // Discovery lines for operators and the e2e harness.

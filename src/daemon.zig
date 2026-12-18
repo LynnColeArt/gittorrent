@@ -453,7 +453,25 @@ fn joinName(d: *Daemon, base: []const u8, sub: []const u8) ![]const u8 {
 
 /// Announces every exported repo's HEAD and publishes the profile.
 /// Returns the number of announced repos.
-pub fn scanAndAnnounce(d: *Daemon) !usize {
+pub fn encodeRootKeyFromIdentity(d: *Daemon) void {
+    hex.encodeBytes20(&d.root_key_hex, &d.opts.identity.shardItemKey(0));
+}
+
+pub fn privateCountOf(d: *Daemon) usize {
+    var n: usize = 0;
+    var it = d.private_repos.iterator();
+    while (it.next()) |_| n += 1;
+    return n;
+}
+
+pub fn privateCount(self: *Daemon) usize {
+        var n: usize = 0;
+        var it = self.private_repos.iterator();
+        while (it.next()) |_| n += 1;
+        return n;
+    }
+
+    pub fn scanAndAnnounce(d: *Daemon) !usize {
     // Announcements themselves (DHT RPCs) run unlocked; the shared
     // maps below take d.mu per touch so serving never stalls behind a
     // slow announce.
@@ -681,6 +699,11 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
         defer d.mu.unlock(d.io);
         if (d.private_repos.get(rend)) |existing| {
             pe = existing;
+            // Refresh the entry: a new ref list (issues pushed after the
+            // window opened) must rebuild the pack + metainfo bundle, and a
+            // rotated shares list must re-derive the keyring state. The
+            // on-demand build repopulates everything from disk.
+            privateDropBundle(d, pe);
         } else {
             pe = try addPrivateEntry(d, repo_dir, secret, rend, wire_mac, keeper_seed, keeper_item_key, content_key);
             d.private_repos.put(d.alloc, pe.rendezvous, pe) catch {
@@ -697,6 +720,28 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
     // R3 keyring gate: publish when the shares file mtime changed or
     // nothing was published yet (covers the zero-members item).
     try keyringPublish(d, pe);
+}
+
+/// Drop the on-demand pack/meta bundle so the next request rebuilds it
+/// from the repository's current refs. Cheap: the pack itself rebuilds
+/// from git on demand.
+fn privateDropBundle(d: *Daemon, pe: *PrivateEntry) void {
+    const fs = Dir.cwd();
+    d.mu.lockUncancelable(d.io);
+    defer d.mu.unlock(d.io);
+    if (pe.sealed_meta) |m| {
+        d.alloc.free(m);
+        pe.sealed_meta = null;
+    }
+    if (pe.plain_meta) |*m| {
+        m.free(d.alloc);
+        pe.plain_meta = null;
+    }
+    if (pe.pack_path) |pp| {
+        fs.deleteFile(d.io, pp) catch {};
+        d.alloc.free(pp);
+        pe.pack_path = null;
+    }
 }
 
 fn addPrivateEntry(

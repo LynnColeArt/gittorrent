@@ -8,6 +8,7 @@ cd "$(dirname "$0")"
 BIN="$PWD/zig-out/bin"
 ROOT="$(mktemp -d /tmp/gt-e2e-XXXXXX)"
 cleanup() {
+    if [ -f /tmp/KEEP_E2E_ROOT ]; then echo "E2E scratch kept: $ROOT"; return; fi
     kill "$DAEMON_PID" 2>/dev/null 2>&1 || true
     [ -f "$ROOT/stderr.log" ] && tail -3 "$ROOT/stderr.log" || true
     [ -f "$ROOT/daemon.log" ] && tail -5 "$ROOT/daemon.log" || true
