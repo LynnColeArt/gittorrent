@@ -89,26 +89,38 @@ fn magnetMain(init: std.process.Init, cmd: []const u8, args: *std.process.Args.I
         return;
     }
 
-    if (positionals.items.len < 2) {
+    // The form word is the first positional after the `magnet` command.
+    if (positionals.items.len < 1) {
         return failUsage(io, "usage: gt magnet latest <user-key> <repo> [--ref <refname>] [--via host:port]\n       gt magnet release <user-key> <repo> <tag> [--via host:port]");
     }
-    const key_arg = positionals.items[0];
+    const form = positionals.items[0];
+    if (std.mem.eql(u8, form, "magnet-clone")) {
+        return failUsage(io, "usage: gt magnet-clone <magnet-uri> <target-dir>");
+    }
+    if (positionals.items.len < 3) {
+        return failUsage(io, "usage: gt magnet latest <user-key> <repo> [--ref <refname>] [--via host:port]\n       gt magnet release <user-key> <repo> <tag> [--via host:port]");
+    }
+    const key_arg = positionals.items[1];
     if (key_arg.len != 40) {
         return failUsage(io, "user key must be 40 hex characters");
     }
-    var key_hex: [40]u8 = undefined;
-    for (key_arg, 0..) |c, i| {
-        key_hex[i] = std.fmt.charToDigit(c, 16) catch return failUsage(io, "user key must be 40 hex characters");
+    for (key_arg) |c| {
+        if (!std.ascii.isHex(c)) return failUsage(io, "user key must be 40 hex characters");
     }
-    const repo = positionals.items[1];
+    // The profile layer wants the 40 hex characters themselves.
+    var key_hex: [40]u8 = key_arg[0..40].*;
+    const repo = positionals.items[2];
 
     var chosen_ref: ?[]const u8 = null;
-    if (std.mem.eql(u8, cmd, "release")) {
-        if (positionals.items.len < 3 or positionals.items.len > 3) {
+    if (std.mem.eql(u8, form, "release")) {
+        if (positionals.items.len != 4) {
             return failUsage(io, "usage: gt magnet release <user-key> <repo> <tag>");
         }
-        chosen_ref = std.fmt.allocPrint(arena, "refs/tags/{s}", .{positionals.items[2]}) catch return error.OutOfMemory;
-    } else if (std.mem.eql(u8, cmd, "latest")) {
+        chosen_ref = std.fmt.allocPrint(arena, "refs/tags/{s}", .{positionals.items[3]}) catch return error.OutOfMemory;
+    } else if (std.mem.eql(u8, form, "latest")) {
+        if (positionals.items.len != 3) {
+            return failUsage(io, "usage: gt magnet latest <user-key> <repo> [--ref <refname>] [--via host:port]");
+        }
         chosen_ref = refname; // may be null: HEAD, then branches, then tags
     } else {
         return failUsage(io, "gt magnet form must be 'latest' or 'release'");

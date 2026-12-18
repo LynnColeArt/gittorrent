@@ -29,6 +29,8 @@ git -C "$ROOT/src-repo" config user.name "gt-e2e"
 echo "peer-to-peer git works" > "$ROOT/src-repo/hello.txt"
 git -C "$ROOT/src-repo" add hello.txt
 git -C "$ROOT/src-repo" commit -qm "e2e seed commit"
+# a release tag: release magnets resolve against it
+git -C "$ROOT/src-repo" tag v0.1
 # the export marker is what makes it announced at all
 touch "$ROOT/src-repo/.git/git-daemon-export-ok"
 # AND an unexported repo: cloning it must fail.
@@ -89,4 +91,31 @@ GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" \
 PATH="$BIN:$PATH" \
 git clone "gittorrent://$USER_KEY/private" "$ROOT/dst-private" > "$ROOT/clone-private.log" 2>&1 \
     && { echo "E2E FAIL: unexported repo was cloneable"; exit 1; }
+
+# 7. magnet flow: latest magnet prints, clones, and verifies; the
+# release magnet resolves the tag announced into the profile.
+MAGNET=$(GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" magnet latest "$USER_KEY" src-repo 2>/dev/null | head -1)
+case "$MAGNET" in
+    magnet:?xt=urn:btih:*) ;;
+    *) echo "E2E FAIL: no magnet printed (got: $MAGNET)"; exit 1 ;;
+esac
+rm -rf "$ROOT/mg-latest"
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" magnet-clone "$MAGNET" "$ROOT/mg-latest" > "$ROOT/mag-latest.log" 2>&1 \
+    || { echo "E2E FAIL: magnet-clone failed"; tail -4 "$ROOT/mag-latest.log"; exit 1; }
+MAG_SHA=$(git -C "$ROOT/mg-latest" rev-parse HEAD)
+[ "$MAG_SHA" = "$DST_SHA" ] || { echo "E2E FAIL: magnet clone head mismatch"; exit 1; }
+grep -q "peer-to-peer git works" "$ROOT/mg-latest/hello.txt" || { echo "E2E FAIL: magnet clone content mismatch"; exit 1; }
+
+RELEASE_MAGNET=$(GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" magnet release "$USER_KEY" src-repo v0.1 2>/dev/null | head -1)
+case "$RELEASE_MAGNET" in
+    magnet:?xt=urn:btih:*) ;;
+    *) echo "E2E FAIL: no release magnet printed"; exit 1 ;;
+esac
+rm -rf "$ROOT/mg-release"
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" "$BIN/gt" magnet-clone "$RELEASE_MAGNET" "$ROOT/mg-release" > "$ROOT/mag-release.log" 2>&1 \
+    || { echo "E2E FAIL: release magnet-clone failed"; tail -4 "$ROOT/mag-release.log"; exit 1; }
+REL_SHA=$(git -C "$ROOT/src-repo" rev-parse refs/tags/v0.1)
+MG_SHA=$(git -C "$ROOT/mg-release" rev-parse refs/tags/v0.1)
+[ "$REL_SHA" = "$MG_SHA" ] || { echo "E2E FAIL: release magnet tag mismatch"; exit 1; }
+grep -q "peer-to-peer git works" "$ROOT/mg-release/hello.txt" || { echo "E2E FAIL: release magnet content mismatch"; exit 1; }
 echo "E2E OK"

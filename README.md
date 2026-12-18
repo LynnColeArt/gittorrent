@@ -29,6 +29,20 @@ with nothing central anywhere in the loop.
 git clone gittorrent://<40-char-user-key>/<repo>
 ```
 
+## Also: magnets
+
+A served repo can be handed out as a plain magnet URI — a frozen one
+per release tag, and a re-printable one for HEAD, both backed by the
+pack torrent the daemon already serves, cross-verifiable against the
+publisher's signed profile:
+
+```sh
+GT_BOOTSTRAP="127.0.0.1:<dht-port>" gt magnet release <user-key> <repo> v1.0
+gt magnet-clone "magnet:?xt=urn:btih:...&x.gt.u=..." my-clone
+```
+
+See [docs/MAGNETS.md](docs/MAGNETS.md).
+
 ## How a clone works
 
 ```mermaid
@@ -203,6 +217,7 @@ keys, sealed payloads, recipient keyrings — is designed in
 [PLAN.md](docs/PLAN.md) — milestones with acceptance criteria ·
 [HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md) — feasibility research ·
 [TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md) — the universe of projects ·
+[MAGNETS.md](docs/MAGNETS.md) — magnet distribution (latest + release) ·
 [BENCHMARKS.md](docs/BENCHMARKS.md) — baselines · [BENCHMARKS-UPSTREAM.md](docs/BENCHMARKS-UPSTREAM.md) — vs the original · [e2e.sh](e2e.sh) — the acceptance harness.
 
 ## License

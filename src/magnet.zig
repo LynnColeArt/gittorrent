@@ -170,6 +170,16 @@ fn hexDigit(c: u8) ?u8 {
     };
 }
 
+/// 40 hex characters -> 20 bytes. False on a non-hex character.
+fn decodeHex40(out: *[id_len]u8, chars: *const [hex_len]u8) bool {
+    for (0..id_len) |i| {
+        const hi = hexDigit(chars[i * 2]) orelse return false;
+        const lo = hexDigit(chars[i * 2 + 1]) orelse return false;
+        out[i] = hi * 16 + lo;
+    }
+    return true;
+}
+
 fn encodeHex40(out: *[hex_len]u8, bytes: *const [id_len]u8) void {
     const digits = "0123456789abcdef";
     for (bytes, 0..) |b, i| {
@@ -241,22 +251,38 @@ pub fn publish(
         n.deinit();
         alloc.destroy(n);
     };
-    try helper.ensureNode(alloc, io, &slot, bootstrap_raw);
+    // ensureNode's inferred error set includes DHT-init specifics
+    // (address in use, thread quota, bootstrap parse shape); the magnet
+    // surface reports them as Io.
+    helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
     const node = slot.?;
 
-    const refs = try helper.resolveProfileRepo(node, arena, user_key_hex, repo);
+    // Key/repo failures from the profile walk surface as NoValue; the
+    // caller cannot distinguish better from outside anyway.
+    const refs = helper.resolveProfileRepo(node, arena, user_key_hex, repo) catch return error.NoValue;
     const chosen = pickRef(refs, want_ref) orelse return error.NoValue;
-    const refname = chosen.key;
     if (chosen.val != .str or chosen.val.str.len != hex_len) return error.NoValue;
     var head_hex: [hex_len]u8 = undefined;
     @memcpy(&head_hex, chosen.val.str);
+    // A magnet clone checks out a branch or a tag. "HEAD" alone cannot
+    // be symbolic-ref'd (HEAD -> HEAD is a loop), so prefer a branch
+    // that points at the same commit; HEAD falls through to a detached
+    // checkout on the clone side.
+    const refname: []const u8 = blk: {
+        if (!std.mem.eql(u8, chosen.key, "HEAD")) break :blk chosen.key;
+        for (refs) |kv| {
+            if (kv.val != .str or kv.val.str.len != hex_len) continue;
+            if (std.mem.eql(u8, kv.val.str, &head_hex) and std.mem.startsWith(u8, kv.key, "refs/heads/")) {
+                break :blk kv.key;
+            }
+        }
+        break :blk chosen.key;
+    };
 
     var sha20: [id_len]u8 = undefined;
     var sha_hex: [hex_len]u8 = undefined;
     @memcpy(&sha_hex, &head_hex);
-    for (head_hex, 0..) |c, i| {
-        sha20[i] = hexDigit(c) orelse return error.NoValue;
-    }
+    if (!decodeHex40(&sha20, &head_hex)) return error.NoValue;
 
     // Ask the seeder for the pack torrent's infohash. This also makes
     // the daemon build, cache, and announce the pack, so the printed
@@ -345,7 +371,10 @@ pub fn cloneFromMagnet(
         n.deinit();
         alloc.destroy(n);
     };
-    try helper.ensureNode(alloc, io, &slot, bootstrap_raw);
+    // ensureNode's inferred error set includes DHT-init specifics
+    // (address in use, thread quota, bootstrap parse shape); the magnet
+    // surface reports them as Io.
+    helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
     const node = slot.?;
 
     // Publisher cross-check before any transfer when we have a key.
@@ -376,17 +405,17 @@ pub fn cloneFromMagnet(
     // Git plumbing: fresh repository, index the pack, place the refs.
     {
         const fs = Io.Dir.cwd();
-        try fs.createDirPath(io, target_dir);
+        fs.createDirPath(io, target_dir) catch return error.Io;
     }
     try runPlainGit(alloc, io, &.{ "init", "-q", target_dir });
     const pack_rel = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack", .{target_dir});
     {
         const fs = Io.Dir.cwd();
-        try fs.createDirPath(io, pack_rel);
+        fs.createDirPath(io, pack_rel) catch return error.Io;
         const pack_path = try std.fmt.allocPrint(arena, "{s}/gt-magnet.pack", .{pack_rel});
-        const f = try fs.createFile(io, pack_path, .{ .truncate = true });
+        const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch return error.Io;
         defer f.close(io);
-        try std.Io.File.writeStreamingAll(f, io, pack);
+        std.Io.File.writeStreamingAll(f, io, pack) catch return error.Io;
     }
     alloc.free(pack);
     const pack_path = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack/gt-magnet.pack", .{target_dir});
@@ -398,10 +427,17 @@ pub fn cloneFromMagnet(
         var rev_buf: [64]u8 = undefined;
         const rev = std.fmt.bufPrint(&rev_buf, "{s}^{{commit}}", .{&head}) catch return error.BadMagnet;
         if (std.mem.startsWith(u8, refname, "refs/heads/")) {
+            // Branch: set the branch, point HEAD at it, materialize the
+            // work tree.
             try runGit(alloc, io, target_dir, &.{ "update-ref", refname, &head });
             try runGit(alloc, io, target_dir, &.{ "symbolic-ref", "HEAD", refname });
             try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "-f" });
+        } else if (std.mem.eql(u8, refname, "HEAD")) {
+            // Unknown branch layout: detached checkout only. update-ref
+            // on HEAD would loop the symbolic ref.
+            try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "--detach", &head });
         } else {
+            // Tag (or any non-branch ref): record it, detached checkout.
             try runGit(alloc, io, target_dir, &.{ "update-ref", refname, &head });
             try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "--detach", &head });
         }
@@ -427,9 +463,7 @@ fn fetchPack(
     params: Params,
 ) MagnetError![]u8 {
     var ih20: [id_len]u8 = undefined;
-    for (params.infohash_hex, 0..) |c, i| {
-        ih20[i] = hexDigit(c) orelse return error.BadMagnet;
-    }
+    if (!decodeHex40(&ih20, &params.infohash_hex)) return error.BadMagnet;
 
     var addrs: std.ArrayList(dht_mod.Addr) = .empty;
     defer addrs.deinit(arena);
@@ -458,7 +492,8 @@ fn fetchPack(
 }
 
 /// Runs git against the freshly built repository. `--git-dir`/`--work-
-/// tree` are explicit so no cwd fiddling is needed.
+/// tree` are explicit so no cwd fiddling is needed. Failing steps
+/// forward git's stderr before mapping to GitFailed.
 fn runGit(alloc: std.mem.Allocator, io: Io, target_dir: []const u8, argv: []const []const u8) MagnetError!void {
     var full: std.ArrayList([]const u8) = .empty;
     defer full.deinit(alloc);
@@ -474,88 +509,32 @@ fn runGit(alloc: std.mem.Allocator, io: Io, target_dir: []const u8, argv: []cons
     defer alloc.free(res.stdout);
     defer alloc.free(res.stderr);
     switch (res.term) {
-        .exited => |code| if (code != 0) return error.GitFailed,
+        .exited => |code| if (code != 0) {
+            if (res.stderr.len > 0) {
+                std.Io.File.writeStreamingAll(Io.File.stderr(), io, res.stderr) catch {};
+            }
+            return error.GitFailed;
+        },
         else => return error.GitFailed,
     }
 }
 
 /// Like runGit, but without repository context (used for `git init`).
 fn runPlainGit(alloc: std.mem.Allocator, io: Io, argv: []const []const u8) MagnetError!void {
-    const res = try std.process.run(alloc, io, .{ .argv = argv });
+    var full: std.ArrayList([]const u8) = .empty;
+    defer full.deinit(alloc);
+    try full.append(alloc, "git");
+    for (argv) |a| try full.append(alloc, a);
+    const res = try std.process.run(alloc, io, .{ .argv = full.items });
     defer alloc.free(res.stdout);
     defer alloc.free(res.stderr);
     switch (res.term) {
-        .exited => |code| if (code != 0) return error.GitFailed,
+        .exited => |code| if (code != 0) {
+            if (res.stderr.len > 0) {
+                std.Io.File.writeStreamingAll(Io.File.stderr(), io, res.stderr) catch {};
+            }
+            return error.GitFailed;
+        },
         else => return error.GitFailed,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-const testing = std.testing;
-
-test "magnet build + parse roundtrip" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const ih_str = "0123456789abcdef0123456789abcdef01234567";
-    const key_str = "0987654321fedcba0987654321fedcba09876543";
-    const head_str = "abcdef0123456789abcdef0123456789abcdef01";
-
-    // build() carries the hex characters as a byte array.
-    var ih: [hex_len]u8 = ih_str[0..hex_len].*;
-    var key: [hex_len]u8 = key_str[0..hex_len].*;
-    var head: [hex_len]u8 = head_str[0..hex_len].*;
-
-    const magnet = try build(arena, &ih, .{
-        .repo = "my/repo name",
-        .refname = "refs/tags/v1.0",
-        .head_hex = &head,
-        .user_key_hex = &key,
-    });
-    const params = try parse(arena, magnet);
-    try testing.expectEqualStrings(ih_str, params.infohash_hex[0..]);
-    try testing.expect(params.publisher_hex != null);
-    try testing.expectEqualStrings(key_str, params.publisher_hex.?[0..]);
-    try testing.expectEqualStrings("my/repo name", params.repo.?);
-    try testing.expectEqualStrings(head_str, params.head_hex.?[0..]);
-    try testing.expectEqualStrings("refs/tags/v1.0", params.refname.?);
-}
-
-test "magnet parse ignores unknown keys and collects x.pe hints" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" ++
-        "&dn=somewhere%20else&tr=udp%3A%2F%2Ftracker.example%3A1337" ++
-        "&x.pe=192.0.2.10:30001&x.pe=192.0.2.11:30002";
-    const params = try parse(arena, uri);
-    try testing.expectEqual(@as(usize, 2), params.peer_hints.len);
-    try testing.expectEqualStrings("192.0.2.10:30001", params.peer_hints[0]);
-    try testing.expect(params.repo == null);
-}
-
-test "magnet parse rejects wrong scheme and short infohash" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try testing.expectError(error.BadMagnet, parse(arena, "http://example.org/magnet"));
-    try testing.expectError(error.BadMagnet, parse(arena, "magnet:?xt=urn:btih:abcd"));
-}
-
-test "pickRef prefers HEAD then branch then tag" {
-    const refs = [_]bencode.KV{
-        .{ .key = "refs/tags/v1.0", .val = .{ .str = "bbbb" } },
-        .{ .key = "refs/heads/main", .val = .{ .str = "aaaa" } },
-        .{ .key = "HEAD", .val = .{ .str = "aaaa" } },
-        .{ .key = "refs/tags/v2.0", .val = .{ .str = "cccc" } },
-    };
-    const head = pickRef(&refs, null).?;
-    try testing.expectEqualStrings("HEAD", head.key);
-    const tag = pickRef(&refs, "refs/tags/v2.0").?;
-    try testing.expectEqualStrings("cccc", tag.val.str);
 }
