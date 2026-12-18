@@ -17,13 +17,23 @@ stock remote-helper interface.
 
 ## What happened first: a benchmark that couldn't run
 
-**Upstream, as shipped in 2015, cannot complete a single clone.** Its
-bittorrent-dht fork (`#dht-store`) serves BEP 44 mutable items with the
-signature fields stripped: `_onGet` reads mutability from the *get
-request* (which never carries `k`/`sig`) and would assign the fields to
-`msg` instead of `msg.r` anyway. Every cross-node profile fetch arrives
-unsigned, fails verification, and the helper dies with "hash not
-found". The daemon never notices because its own put self-stores.
+**In the studied revision and dependency configuration, upstream cannot
+complete a single clone.** Its bittorrent-dht fork (`#dht-store`)
+serves BEP 44 mutable items with the signature fields stripped:
+`_onGet` reads mutability from the *get request* (which never carries
+`k`/`sig`) and would assign the fields to `msg` instead of `msg.r`
+anyway. Every cross-node profile fetch arrives unsigned, fails
+verification, and the helper dies with "hash not found". The daemon
+never notices because its own put self-stores.
+
+Scope of that claim, deliberately kept precise: this is a structural
+defect in the studied revision (`7b25402`, v0.1.9) with its declared
+dependency graph as installable today — **not** an audited statement
+about every historical version. What the defect does establish is a
+wire contract where any cross-node consumer of a mutable item fails,
+which is consistent with the 2015 original being an
+announcement-phase proof of concept rather than a working transport;
+no historical revision was rebuilt here to check otherwise.
 
 To measure upstream's *intended* behavior, the bench applies a
 disclosed three-line patch to its checkout
@@ -114,7 +124,10 @@ process footprints above dwarf the disk numbers.
   zig helper cannot parse upstream's JSON profile; upstream's helper
   cannot parse the port's shard chain. Documented divergence, not an
   accident: profiles of any size and monotonic sequences were the
-  port's reason for changing the format.
+  port's reason for changing the format. Standing disposition from the
+  same review: wire-level interoperability where practical is
+  sufficient; the sharded profile architecture is not on the table as
+  a trade for compatibility with a historical proof of concept.
 - **Upstream cannot serve what it announces without a bench patch**
   (above). The port can, and serves it to upstream's own clients at the
   pack layer (the piece engine speaks the shapes upstream's webtorrent
@@ -123,6 +136,13 @@ process footprints above dwarf the disk numbers.
 ## Notes and limits
 
 - Loopback only; single-seeder swarms; no NAT/WAN/multi-peer scenarios.
+  On the fat clone the whole decentralized layer costs ~159 ms over
+  plain `git daemon` (966 vs 807 ms) — decentralized discovery and
+  transport for ~1.2x the native cost at this size. That balance is a
+  sequential-transport artifact: the piece engine walks
+  one-request-at-a-time, and TCP_NODELAY only removes the ~40 ms
+  loopback stall, not round-trip count. Pipelining is the flagged next
+  performance item (PLAN.md M9).
 - The port's piece engine fetches pieces sequentially from one peer
   (no pipelining). After the NODELAY fix it still lands between plain
   git and upstream on loopback; pipelining is the obvious next step and

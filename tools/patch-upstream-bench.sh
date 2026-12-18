@@ -5,10 +5,12 @@
 # so tools/bench-vs-upstream.sh can measure upstream's *intended*
 # behavior on a modern Node.
 #
-# Finding (2026-12-18): upstream cannot complete a `git clone` over its
-# own protocol. node_modules/bittorrent-dht (cjb fork of v3.1.0,
-# #dht-store branch) serves BEP 44 mutable items with the signature
-# fields stripped on the wire:
+# Finding (2026-12-18), scoped to the studied state: the cjb/GitTorrent
+# revision under study (7b25402, v0.1.9) with its declared dependencies
+# as installed today cannot complete a `git clone` over its own
+# protocol. node_modules/bittorrent-dht (cjb fork of v3.1.0, #dht-store
+# branch) serves BEP 44 mutable items with the signature fields
+# stripped on the wire:
 #
 #   client.js DHT.prototype._onGet:
 #     var isMutable = message.a.k || message.a.sig     <- reads the GET

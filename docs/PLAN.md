@@ -72,11 +72,48 @@ mapped to a disposition. Items land in the milestone that fits them.
   logging, timeouts/limits audit, fsync-on-write for received packs,
   man pages, release pipeline, `v0.1.0` tag; then delete the study work
   tree at `~/work-trees/gittorrent-study`.
-- **M8 — interop experiment (timeboxed)**: run the original JS
-  implementation against this port on localhost. Expected blockers are
-  the 2015 npm dependency tree (`webtorrent@0.48`, node-version gates);
-  the experiment is abandoned at its timebox with findings recorded —
-  BEP-5 wire conformance is covered by spec vectors regardless.
+- **M8 — interop experiment** (done, absorbed into the benchmark):
+  the original JS was revived on Node 20 and driven against this port
+  by `tools/bench-vs-upstream.sh` (see `docs/BENCHMARKS-UPSTREAM.md`),
+  instead of being abandoned at a timebox. Findings: the studied
+  upstream revision cannot complete a clone over its own protocol
+  without a disclosed bench patch; the original required a swarm anchor
+  from its own dependencies; the port required four bug fixes the
+  comparison exposed (piece index, frame arena, metainfo lifetime,
+  TCP_NODELAY). Cross-stack profile parsing fails by design in both
+  directions (sharded bencode vs upstream's 950-byte JSON).
+- **M9 — beyond the bench: scale, robustness, network reality**
+  (proposed 2026-12-18 in the post-benchmark review of
+  `docs/BENCHMARKS-UPSTREAM.md`; the bench suite had only ever exercised
+  single-piece packs, so coverage was shallower than the green count
+  suggested). Acceptance criteria, each measurable:
+  - *Large transfers:* 100 MB, 1 GB, and multi-GB pack clones complete;
+    per-size throughput and peak RSS recorded (extend
+    `tools/bench-vs-upstream.sh` with bigger scenarios). Daemon memory
+    at rest must not scale with pack size (the piece engine currently
+    holds the whole pack in memory — the storage path needs a revisit
+    before multi-GB is honest).
+  - *Pipelining:* the piece engine requests windows of pieces instead
+    of one-at-a-time. TCP_NODELAY only removed the ~40 ms loopback
+    stall; sequential round trips remain the dominant cost over any
+    real network. *Accept:* WAN-shaping benchmark shows the fat-clone
+    wall dominated by bandwidth, not RTT count.
+  - *Real network conditions:* latency, packet loss, bandwidth caps,
+    peers across machines; clone degrades gracefully instead of
+    wedging.
+  - *Multi-peer downloads:* concurrent piece retrieval from more than
+    one seeder; seeder disappearance mid-transfer recovers or fails
+    cleanly; interrupted transfers do not corrupt the target repo
+    (`git index-pack --verify` gate stays).
+  - *Profile scaling:* thousands of repositories per profile; shard
+    traversal cost measured; concurrent republishes serialize through
+    the persisted-seq path; a stale or broken shard chain is rejected
+    without regressing state.
+  - *Visibility & security:* per the feasibility research in
+    `docs/TRACKERS-AND-VISIBILITY.md` — authenticated discovery,
+    encrypted transport, revocation, key rotation. Stays at the
+    native-protocol layer; the compat layer keeps announce strict
+    opt-in.
 
 ## Testing doctrine
 
