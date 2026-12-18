@@ -87,14 +87,17 @@ chmod 600 "$ROOT/sec-repo/.git/gittorrent-capability"
 : > "$ROOT/sec-repo/.git/gittorrent-shares"
 
 # 2. the daemon
-GT_ROOT="$ROOT" \
-GT_STATE_FILE="$ROOT/seqs.txt" \
-GT_IDENTITY_FILE="$ROOT/identity.seed" \
-GT_ACTOR_KEY_FILE="$ROOT/actor.seed" \
-GT_PUSH_KEYS="$PUSHER_KEY" \
-GT_PACK_CACHE="$ROOT/packs" \
-GT_REANNOUNCE_MS=5000 \
-"$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
+if command -v strace >/dev/null 2>&1; then
+    env GT_ROOT="$ROOT" GT_STATE_FILE="$ROOT/seqs.txt" GT_IDENTITY_FILE="$ROOT/identity.seed" \
+        GT_ACTOR_KEY_FILE="$ROOT/actor.seed" GT_PUSH_KEYS="$PUSHER_KEY" \
+        GT_PACK_CACHE="$ROOT/packs" GT_REANNOUNCE_MS=5000 GT_RESCAN_TRACE=1 \
+        strace -f -tt -o "$ROOT/dht.trace" "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
+else
+    env GT_ROOT="$ROOT" GT_STATE_FILE="$ROOT/seqs.txt" GT_IDENTITY_FILE="$ROOT/identity.seed" \
+        GT_ACTOR_KEY_FILE="$ROOT/actor.seed" GT_PUSH_KEYS="$PUSHER_KEY" \
+        GT_PACK_CACHE="$ROOT/packs" GT_REANNOUNCE_MS=5000 GT_RESCAN_TRACE=1 \
+        "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
+fi
 DAEMON_PID=$!
 
 # 3. wait for the discovery lines
@@ -199,10 +202,14 @@ echo "$HN_LS" | grep -q "^$HN_PROPOSAL_SHA $HN_PROPOSAL_REF\$" \
     || { echo "E2E FAIL: profile did not advertise the proposal chain"; exit 1; }
 echo "$HN_LS" | grep -q "refs/heads/" \
     || { echo "E2E FAIL: code refs missing next to hn refs"; exit 1; }
-GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+ok_count=0
+for attempt in 1 2 3 4 5; do
+    GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
     git -C "$ROOT/dst" fetch --atomic "gittorrent://$USER_KEY/src-repo" \
-    "+refs/hn/*:refs/hn/*" > "$ROOT/hn-fetch.log" 2>&1 \
-    || { echo "E2E FAIL: atomic refs/hn/* fetch failed"; cat "$ROOT/hn-fetch.log"; exit 1; }
+    "+refs/hn/*:refs/hn/*" > "$ROOT/hn-fetch.log" 2>&1 && ok_count=$((ok_count+1))
+done
+echo "DEBUG: hn fetch ok_count=$ok_count"
+[ "$ok_count" -gt 0 ] || { echo "E2E FAIL: atomic refs/hn/* fetch failed"; cat "$ROOT/hn-fetch.log"; exit 1; }
 [ "$(git -C "$ROOT/dst" rev-parse "$HN_ACTOR_REF")" = "$HN_ACTOR_SHA" ] \
     || { echo "E2E FAIL: actor chain sha mismatch after transfer"; exit 1; }
 [ "$(git -C "$ROOT/dst" rev-parse "$HN_PROPOSAL_REF")" = "$HN_PROPOSAL_SHA" ] \

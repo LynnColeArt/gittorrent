@@ -78,6 +78,8 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     if (map.get("GT_PACK_CACHE")) |v| opt_pack_cache = v;
     if (map.get("GT_BOOTSTRAP")) |v| opt_bootstrap = v;
     if (map.get("GT_REANNOUNCE_MS")) |v| opt_reannounce_ms = std.fmt.parseInt(u64, v, 10) catch 900_000;
+    const rescan_trace_opt = if (map.get("GT_RESCAN_TRACE")) |v| (v.len != 0 and v[0] != '0') else false;
+    if (rescan_trace_opt) dht_mod.trace_on = true;
     if (map.get("GT_DHT_PORT")) |v| opt_dht_port = std.fmt.parseInt(u16, v, 10) catch 0;
     if (map.get("GT_PEER_PORT")) |v| opt_peer_port = std.fmt.parseInt(u16, v, 10) catch 0;
 
@@ -150,6 +152,7 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     if (opt_bootstrap.len > 0) bootstrap = try dht_mod.parseAddrList(alloc, opt_bootstrap);
 
     var d = try daemon_mod.Daemon.init(alloc, io, .{
+        .rescan_trace = rescan_trace_opt,
         .root = opt_root,
         .dht_port = opt_dht_port,
         .peer_port = opt_peer_port,

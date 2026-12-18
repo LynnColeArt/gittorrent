@@ -197,6 +197,8 @@ const MsgError = error{
 
 const QueryError = MsgError || bencode.EncodeError || bep44.AuthError;
 
+pub var trace_on: bool = false;
+
 pub const Dht = struct {
     alloc: std.mem.Allocator,
     io: Io,
@@ -691,10 +693,27 @@ pub const Dht = struct {
         args: bencode.Value,
         timeout_ms: u64,
     ) RpcError!bencode.Value {
+        if (trace_on and std.mem.eql(u8, method, "put")) {
+            var tb: [80]u8 = undefined;
+            const l = std.fmt.bufPrint(&tb, "gt: rpcCall put to port {d}\n", .{to.port}) catch "gt: rpcCall put\n";
+            Io.File.writeStreamingAll(Io.File.stderr(), self.io, l) catch {};
+        }
         const ticket = try self.rpcSend(arena, to, method, args);
         defer self.rpcDrop(ticket);
         const deadline_ms = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
-        return self.rpcAwait(arena, ticket, deadline_ms);
+        const result = self.rpcAwait(arena, ticket, deadline_ms);
+        if (trace_on and std.mem.eql(u8, method, "put")) {
+            if (result) |_| {
+                var tb: [80]u8 = undefined;
+                const l = std.fmt.bufPrint(&tb, "gt: rpcCall put done\n", .{}) catch "gt: put done\n";
+                Io.File.writeStreamingAll(Io.File.stderr(), self.io, l) catch {};
+            } else |e| {
+                var tb: [80]u8 = undefined;
+                const l = std.fmt.bufPrint(&tb, "gt: rpcCall put err {any}\n", .{e}) catch "gt: put err\n";
+                Io.File.writeStreamingAll(Io.File.stderr(), self.io, l) catch {};
+            }
+        }
+        return result;
     }
 
     /// Drops a routing-table entry. Queries evict nodes that fail to
@@ -1222,6 +1241,11 @@ pub const Dht = struct {
 
         var round: usize = 0;
         while (round < self.cfg.lookup_max_rounds) : (round += 1) {
+            if (trace_on) {
+                var tb2: [64]u8 = undefined;
+                const l2 = std.fmt.bufPrint(&tb2, "gt: lookup round {d} cands {d}\n", .{ round, cands.items.len }) catch "gt: lookup round\n";
+                Io.File.writeStreamingAll(Io.File.stderr(), self.io, l2) catch {};
+            }
             var ids: std.ArrayList(usize) = .empty;
             for (cands.items, 0..) |c, i| {
                 if (!c.queried) try ids.append(arena, i);
@@ -1341,7 +1365,13 @@ pub const Dht = struct {
         var target: [20]u8 = undefined;
         bep44.itemKeyForBytes(&target, pubkey_bytes);
 
+        if (trace_on) Io.File.writeStreamingAll(Io.File.stderr(), self.io, "gt: putItem looking up\n") catch {};
         const addresses = try self.lookupClosestNodes(target);
+        if (trace_on) {
+            var tb: [64]u8 = undefined;
+            const line = std.fmt.bufPrint(&tb, "gt: putItem addrs {d}\n", .{addresses.len}) catch "gt: putItem addrs\n";
+            Io.File.writeStreamingAll(Io.File.stderr(), self.io, line) catch {};
+        }
         defer self.alloc.free(addresses);
 
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);

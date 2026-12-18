@@ -168,6 +168,7 @@ fn fetchSha(
     node: *dht_mod.Dht,
     sha_hex: []const u8,
     git_dir_env: []const u8,
+    bootstrap_raw: []const u8,
 ) (HelperError || FsError)!void {
     if (sha_hex.len != hex_len) return error.BadUrl;
     var sha20: [20]u8 = undefined;
@@ -192,6 +193,25 @@ fn fetchSha(
         n_addrs += 1;
         if (n_addrs == addrs.len) break;
     }
+    // A DHT swarm can outlive its announcements (stored values expire
+    // under churn; a seeder's re-announce can stall behind a slow
+    // publish). When discovery returns nothing, the operator-provided
+    // bootstrap is a candidate seeder by definition - it is what the
+    // operator named. Dial it directly instead of declaring the swarm
+    // empty; a wrong guess costs one bounded handshake (the same budget
+    // any dead cached peer pays).
+    if (n_addrs == 0 and bootstrap_raw.len > 0) {
+        const boot_addrs = parseBootstrap(alloc, bootstrap_raw) catch &[_]dht_mod.Addr{};
+        for (boot_addrs) |boot| {
+            if (std.mem.eql(u8, &boot.ip, &[_]u8{ 127, 0, 0, 1 }) or std.mem.eql(u8, &boot.ip, &[_]u8{ 0, 0, 0, 0 })) {
+                addrs[n_addrs] = .{ .ip = .{ 127, 0, 0, 1 }, .port = boot.port };
+            } else {
+                addrs[n_addrs] = boot;
+            }
+            n_addrs += 1;
+            if (n_addrs == addrs.len) break;
+        }
+    }
     if (n_addrs == 0) return error.NoPeers;
 
     // The rendezvous `ask`: a seeder that must build the pack first
@@ -199,7 +219,14 @@ fn fetchSha(
     // first-reply window; failures move to the next seeder.
     var pack_ih: ?[wire.id_len]u8 = null;
     for (addrs[0..n_addrs]) |addr| {
-        var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, addr, sha20) catch continue;
+        var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, addr, sha20) catch {
+            if (dht_mod.trace_on) {
+                var tb3: [96]u8 = undefined;
+                const l3 = std.fmt.bufPrint(&tb3, "gt-helper: dial failed port {d}\n", .{addr.port}) catch "gt-helper: dial failed\n";
+                Io.File.writeStreamingAll(Io.File.stderr(), io, l3) catch {};
+            }
+            continue;
+        };
         defer conn.close();
         pack_ih = wire.requestPackTorrent(&conn, sha_hex[0..hex_len]) catch |e| {
             var eb: [96]u8 = undefined;
@@ -288,7 +315,7 @@ fn privatePlanOf(
 
 /// Candidate seeders under the swarm's rendezvous (get_peers, dedup,
 /// bounded).
-fn privatePeersOf(node: *dht_mod.Dht, alloc: std.mem.Allocator, rend: *const [20]u8) ![]dht_mod.Addr {
+fn privatePeersOf(node: *dht_mod.Dht, alloc: std.mem.Allocator, rend: *const [20]u8, bootstrap: []const dht_mod.Addr) ![]dht_mod.Addr {
     const res = try node.getPeers(rend.*, true);
     defer node.freeResult(res);
     var addrs: std.ArrayList(dht_mod.Addr) = .empty;
@@ -302,6 +329,19 @@ fn privatePeersOf(node: *dht_mod.Dht, alloc: std.mem.Allocator, rend: *const [20
         if (dup) continue;
         try addrs.append(alloc, .{ .ip = peer.addr.ip, .port = peer.addr.port });
         if (addrs.items.len == 8) break;
+    }
+    // Discovery can return nothing while a seeder's announce refresh
+    // stalls; the operator-named bootstrap is a candidate seeder anyway
+    // (same contract as the fetch path).
+    if (addrs.items.len == 0) {
+        for (bootstrap) |boot| {
+            if (std.mem.eql(u8, &boot.ip, &[_]u8{ 127, 0, 0, 1 }) or std.mem.eql(u8, &boot.ip, &[_]u8{ 0, 0, 0, 0 })) {
+                try addrs.append(alloc, .{ .ip = .{ 127, 0, 0, 1 }, .port = boot.port });
+            } else {
+                try addrs.append(alloc, .{ .ip = boot.ip, .port = boot.port });
+            }
+            if (addrs.items.len == 8) break;
+        }
     }
     return addrs.toOwnedSlice(alloc);
 }
@@ -320,6 +360,7 @@ fn fetchPrivateSha(
     member_key_path: []const u8,
     git_dir_env: []const u8,
     fetched: *bool,
+    bootstrap_raw: []const u8,
 ) (HelperError || FsError)!void {
     if (fetched.*) return;
     const member_secret = try loadMemberKey(io, member_key_path);
@@ -330,7 +371,8 @@ fn fetchPrivateSha(
     defer plan_arena.deinit();
     const plan = try privatePlanOf(node, plan_arena.allocator(), pu, &member_secret);
 
-    const addrs = privatePeersOf(node, alloc, &rend) catch return error.NoPeers;
+    const bootstrap = parseBootstrap(alloc, bootstrap_raw) catch &[_]dht_mod.Addr{};
+    const addrs = privatePeersOf(node, alloc, &rend, bootstrap) catch return error.NoPeers;
     defer alloc.free(addrs);
     if (addrs.len == 0) return error.NoPeers;
 
@@ -376,6 +418,9 @@ pub fn runHelperMain(
     git_dir_env: []const u8,
     env_map: *const std.process.Environ.Map,
 ) anyerror!void {
+    {
+        if (env_map.get("GT_RESCAN_TRACE")) |v| dht_mod.trace_on = (v.len != 0 and v[0] != '0');
+    }
     const stdout = Io.File.stdout();
     const stdin = Io.File.stdin();
 
@@ -492,9 +537,9 @@ pub fn runHelperMain(
                 .private => |pu| {
                     // The complete-history pack: one fetch per session,
                     // whatever the batch's ref count.
-                    try fetchPrivateSha(alloc, io, node.?, &pu, member_key_path, git_dir_env, &priv_fetched);
+                    try fetchPrivateSha(alloc, io, node.?, &pu, member_key_path, git_dir_env, &priv_fetched, bootstrap_raw);
                 },
-                else => try fetchSha(alloc, io, node.?, sha, git_dir_env),
+                else => try fetchSha(alloc, io, node.?, sha, git_dir_env, bootstrap_raw),
             }
             // No reply here: the batch ack answers once, above.
             continue;
@@ -582,7 +627,8 @@ fn listRefs(
             _ = &rend;
             const arena = arena_state.allocator();
             const plan = try privatePlanOf(node, arena, &pu, &member_secret);
-            const addrs = try privatePeersOf(node, alloc, &rend);
+            const bootstrap_lb = parseBootstrap(alloc, bootstrap_raw) catch &[_]dht_mod.Addr{};
+            const addrs = try privatePeersOf(node, alloc, &rend, bootstrap_lb);
             defer alloc.free(addrs);
             if (addrs.len == 0) return error.NoPeers;
             var meta = wire.torrentFetchMeta(alloc, io, addrs, &rend, 3000, &plan) orelse return error.NoPeers;

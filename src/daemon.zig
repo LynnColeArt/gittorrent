@@ -36,6 +36,8 @@ const privacy = @import("privacy.zig");
 pub const Options = struct {
     root: []const u8,
     dht_port: u16 = 0,
+    /// Extra rescan diagnostics (binary sets it from GT_RESCAN_TRACE).
+    rescan_trace: bool = false,
     peer_port: u16 = 0,
     bootstrap: []const dht_mod.Addr = &.{},
     identity: *const bep44.Identity,
@@ -140,6 +142,10 @@ pub const Daemon = struct {
     /// Periodic re-announce + rescan cadence (0 disables the thread).
     reannounce_ms: u64 = 900_000,
     reannounce_thread: ?std.Thread = null,
+    publish_busy: std.atomic.Value(bool) = .init(false),
+    publish_items_tick: bool = false,
+    dht_io_holder: ?*std.Io.Threaded = null,
+    reannounce_thread_io: ?std.Io.Threaded = null,
     /// Per-connection serve threads (each connection is served
     /// concurrently; `max_serve_threads` bounds the set). Spawned only
     /// by the accept loop, joined by stopAndJoin.
@@ -159,8 +165,15 @@ pub const Daemon = struct {
     started: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, io: Io, opts: Options) !Daemon {
+        setRescanTrace(opts.rescan_trace);
         const bind = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(opts.dht_port) };
-        var dht_node = try dht_mod.Dht.init(alloc, io, bind, .{});
+        // The DHT runs on a DEDICATED Io worker pool: every rpcCall's
+        // timeout must be enforced even when the shared pool the serve
+        // threads drain is wedged. A DHT whose timeouts do not fire stops
+        // refreshing items, and peers then resolve a decayed swarm.
+        const dht_io_holder = try alloc.create(std.Io.Threaded);
+        dht_io_holder.* = std.Io.Threaded.init(alloc, .{ .argv0 = .empty });
+        var dht_node = try dht_mod.Dht.init(alloc, dht_io_holder.io(), bind, .{});
         errdefer dht_node.deinit();
         const peer_addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(opts.peer_port) };
         var server = try net.IpAddress.listen(&peer_addr, io, .{ .reuse_address = true });
@@ -174,6 +187,7 @@ pub const Daemon = struct {
             .io = io,
             .opts = opts,
             .dht = dht_node,
+        .dht_io_holder = dht_io_holder,
             .server = server,
         };
     }
@@ -471,7 +485,33 @@ pub fn privateCount(self: *Daemon) usize {
         return n;
     }
 
-    pub fn scanAndAnnounce(d: *Daemon) !usize {
+    var rescan_trace = false;
+
+pub fn setRescanTrace(value: bool) void {
+    rescan_trace = value;
+}
+
+fn rescanTraceEnabled(io: Io) bool {
+    _ = io;
+    return rescan_trace;
+}
+
+fn rescanTrace(io: Io, comptime fmt: []const u8, args: anytype) void {
+    if (!rescanTraceEnabled(io)) return;
+    var tb: [128]u8 = undefined;
+    const line = std.fmt.bufPrint(&tb, "gt: rescan: " ++ fmt ++ "\n", args) catch "gt: rescan\n";
+    Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
+}
+
+pub fn scanAndAnnounce(d: *Daemon) !usize {
+    return scanAndAnnounceOpt(d, true);
+}
+
+/// `publish_items=false` runs ONLY the announce side (commit shas,
+/// rendezvous) - the discovery-critical half of the rescan. The
+/// profile / keyring item publishes (the side that can stall on DHT
+/// writes) are gated behind the flag and run on the publish thread.
+pub fn scanAndAnnounceOpt(d: *Daemon, publish_items: bool) !usize {
     // Announcements themselves (DHT RPCs) run unlocked; the shared
     // maps below take d.mu per touch so serving never stalls behind a
     // slow announce.
@@ -487,6 +527,7 @@ pub fn privateCount(self: *Daemon) usize {
     }
     try exportedRepoDirs(d, &repo_dirs);
     try privateRepoDirs(d, &private_dirs);
+    rescanTrace(d.io, "public {d} private {d}", .{ repo_dirs.items.len, private_dirs.items.len });
 
     // Everything below lives in one per-call arena (element slices are
     // arena-backed, so only the arena frees — never the gpa).
@@ -511,7 +552,12 @@ pub fn privateCount(self: *Daemon) usize {
             Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
             continue;
         }
-        const refs = packdriver.lsRemote(d.alloc, d.io, repo_dir, ".") catch continue;
+        rescanTrace(d.io, "profiling {s}", .{basename(repo_dir)});
+        const refs = packdriver.lsRemote(d.alloc, d.io, repo_dir, ".") catch {
+            rescanTrace(d.io, "lsRemote failed for {s}", .{repo_dir});
+            continue;
+        };
+        rescanTrace(d.io, "refs {d}", .{refs.len});
         defer {
             for (refs) |r| {
                 d.alloc.free(r.name);
@@ -557,6 +603,8 @@ pub fn privateCount(self: *Daemon) usize {
         }
     }
 
+    if (!publish_items) return announced_n;
+    rescanTrace(d.io, "publishing profile entries {d}", .{profile_repos.items.len});
     if (profile_repos.items.len > 0) {
         const result = try profile_mod.publishProfile(&d.dht, d.opts.identity, d.alloc, profile_repos.items, &seqNext, @ptrCast(d.opts.seq_store), &seqRecord);
         defer d.alloc.free(result.shard_keys);
@@ -715,11 +763,15 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
 
     // R1: the private announce says only "this swarm has a seeder";
     // announce_peer(rendezvous, port), no payload, no sha.
+    rescanTrace(d.io, "private announce + keyring gate {d}", .{pe.generation});
     _ = d.dht.announcePeer(rend, ownPeerPortOf(d)) catch 0;
 
+    rescanTrace(d.io, "private announce done", .{});
     // R3 keyring gate: publish when the shares file mtime changed or
     // nothing was published yet (covers the zero-members item).
+    if (!d.publish_items_tick) return;
     try keyringPublish(d, pe);
+    rescanTrace(d.io, "keyring publish done", .{});
 }
 
 /// Drop the on-demand pack/meta bundle so the next request rebuilds it
@@ -1089,18 +1141,23 @@ fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
 /// served, including cached pack torrents. Announcements are one-shot
 /// in the BitTorrent DHT; swarms decay, so this loop is what keeps a
 /// long-lived seeded repo actually discoverable.
-pub fn reannounceLoop(d: *Daemon) void {
+pub fn reannounceLoop(d: *Daemon, loop_io: Io) void {
     while (d.running.load(.acquire)) {
         var waited: u64 = 0;
         while (waited < d.reannounce_ms and d.running.load(.acquire)) {
-            d.io.sleep(
+            loop_io.sleep(
                 .{ .nanoseconds = 250 * std.time.ns_per_ms },
                 .awake,
             ) catch {};
             waited += 250;
         }
         if (!d.running.load(.acquire)) return;
-        // PackTorrent re-announcements: one announce per cached pack.
+        // Swarm refreshes FIRST, publishes second: an announce loop that
+        // stops refreshing is how long-lived windows quietly rot (stored
+        // items expire, every later peer resolves an empty swarm). The
+        // heavy per-tick publishes (profile shards, keyring items) run at
+        // the end of the scan; if one of them ever wedges, the cheap
+        // announces here still flowed on every later tick.
         d.mu.lockUncancelable(d.io);
         var pack_ihs: [8][20]u8 = undefined;
         var n_packs: usize = 0;
@@ -1112,21 +1169,101 @@ pub fn reannounceLoop(d: *Daemon) void {
                 }
             }
         }
-        const own_peer = ownPeerPortOf(d);
+        // Previously announced commit shas (capped) — the fetcher's
+        // get_peers source — re-announced before any item publish can
+        // stall the scan.
+        var sha_ihs: [64][40]u8 = undefined;
+        var n_shas: usize = 0;
+        var it_announced = d.announced.iterator();
+        while (it_announced.next()) |entry| {
+            if (n_shas == sha_ihs.len) break;
+            sha_ihs[n_shas] = entry.key_ptr.*;
+            n_shas += 1;
+        }
+        // Private swarm rendezvous: keeps `announce_peer(rendezvous, port)`
+        // alive for long-lived capability windows.
+        var rend_ihs: [8][20]u8 = undefined;
+        var n_rends: usize = 0;
+        var it_private = d.private_repos.iterator();
+        while (it_private.next()) |entry| {
+            if (n_rends == rend_ihs.len) break;
+            rend_ihs[n_rends] = entry.key_ptr.*;
+            n_rends += 1;
+        }
         d.mu.unlock(d.io);
+        const own_peer = ownPeerPortOf(d);
         for (pack_ihs[0..n_packs]) |ih| {
+            _ = d.dht.announcePeer(ih, own_peer) catch 0;
+        }
+        for (sha_ihs[0..n_shas]) |sha_hex| {
+            var sha20: [20]u8 = undefined;
+            hex.decodeBytes20(&sha20, &sha_hex) catch continue;
+            _ = d.dht.announcePeer(sha20, own_peer) catch 0;
+        }
+        for (rend_ihs[0..n_rends]) |ih| {
             _ = d.dht.announcePeer(ih, own_peer) catch 0;
         }
         // Rescan: announces new commits and new tags; the profile
         // republishes with a strictly greater seq from the store.
-        _ = scanAndAnnounce(d) catch 0;
+        // A serve path that parks while holding `d.mu` must never wedge
+        // the rescan cadence: announces decaying quietly is the failure
+        // mode every peer later sees as an empty swarm. If the shared map
+        // lock is contended, skip this tick and let the next one take it
+        // (the loop still re-announces cached pack infohashes above).
+        if (!d.mu.tryLock()) continue;
+        d.mu.unlock(d.io);
+                // The announce refresh is the fetch path's ONLY discovery source
+        // and must never queue behind an item publish that can stall; the
+        // profile / keyring publishes run in a bounded side-thread below.
+        const rescanned: usize = scanAndAnnounceOpt(d, false) catch |e| {
+            // A silent rescan failure is how long-lived windows quietly
+            // rot: announces stop refreshing, stored items expire, and
+            // every later fetch sees an empty swarm. Surface it.
+            const tick_err = std.fmt.bufPrint(&tick_buf, "gt: rescan failed: {any}\n", .{e}) catch "gt: rescan failed\n";
+            Io.File.writeStreamingAll(Io.File.stderr(), d.io, tick_err) catch {};
+            continue;
+        };
+        _ = rescanned;
+        if (!d.publish_busy.swap(true, .acquire)) {
+            const publisher = std.Thread.spawn(.{}, reannouncePublish, .{d}) catch {
+                d.publish_busy.store(false, .release);
+                continue;
+            };
+            publisher.detach();
+        }
     }
 }
 
+var tick_buf: [96]u8 = undefined;
+
 /// Spawns the re-announce/rescan thread when cadence is enabled.
+/// Runs the item-publishing half of a rescan (profile shards, keyring
+/// item) so a stalled DHT write can never stop the announce refresh.
+fn reannouncePublish(d: *Daemon) void {
+    defer d.publish_busy.store(false, .release);
+    d.publish_items_tick = true;
+    _ = scanAndAnnounceOpt(d, true) catch |e| {
+        const tick_err = std.fmt.bufPrint(&tick_buf, "gt: publish failed: {any}\n", .{e}) catch "gt: publish failed\n";
+        Io.File.writeStreamingAll(Io.File.stderr(), d.io, tick_err) catch {};
+    };
+}
+
 pub fn startReannounce(d: *Daemon) void {
     if (d.reannounce_ms == 0) return;
-    d.reannounce_thread = std.Thread.spawn(.{}, reannounceLoop, .{d}) catch null;
+    // The re-announce loop gets a PRIVATE Io worker pool: it must never
+    // contend with the shared pool the serve threads drain (a wedged
+    // serve-side op must not cost this thread its announce cadence —
+    // that decay is the failure every peer later sees as an empty swarm).
+    const thread_io = std.Io.Threaded.init(d.alloc, .{ .argv0 = .empty });
+    d.reannounce_thread_io = thread_io;
+    d.reannounce_thread = std.Thread.spawn(.{}, reannounceLoop, .{d, d.reannounce_thread_io.?.io()}) catch |e| {
+        // A daemon whose re-announce loop failed to start decays silently:
+        // stored announces expire, every later peer resolves an empty swarm.
+        // Loud refusal beats a window that looks alive while it rots.
+        const msg = std.fmt.allocPrint(d.alloc, "gt: re-announce loop failed to start ({any}); seeding will decay\n", .{e}) catch "gt: re-announce loop failed to start; seeding will decay\n";
+        Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
+        return;
+    };
 }
 
 /// Bound on concurrently served connections. A hostile swarm cannot
