@@ -20,6 +20,13 @@
 //!                      may push publications to this daemon's exported
 //!                      repos (T2, docs/PUSH-PATH.md). Unset or empty =
 //!                      fetch-only (the default; every push refused)
+//!   GT_CAPABILITY_FILE  private-swarm input (M10,
+//!                      docs/PRIVATE-SWARMS.md): names a repo's
+//!                      gittorrent-capability file — that repo becomes
+//!                      a private swarm (announced only at its
+//!                      rendezvous; no commit sha, no profile)
+//!   GT_SHARE_FILE      the repo's gittorrent-shares list; the keyring
+//!                      item republishes whenever its mtime changes
 //!
 //! On startup it prints discovery lines for operators/scripts:
 //!   `dht-port <n>`, `user-key <40 hex>`, `actor-key <40 hex>` (when
@@ -131,6 +138,14 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     seq_store.* = profile_mod.SeqStore.init(alloc, io, opt_state);
     try seq_store.load();
 
+    // The keyring namespace keeps its own sequence file so a private
+    // swarm's rotations never touch the profile shard sequences.
+    var keyring_state_buf: [512]u8 = undefined;
+    const keyring_state = std.fmt.bufPrint(&keyring_state_buf, "{s}.keyring", .{opt_state}) catch return error.BadStatePath;
+    const keyring_seq_store = try alloc.create(profile_mod.SeqStore);
+    keyring_seq_store.* = profile_mod.SeqStore.init(alloc, io, keyring_state);
+    try keyring_seq_store.load();
+
     var bootstrap: []dht_mod.Addr = &.{};
     if (opt_bootstrap.len > 0) bootstrap = try dht_mod.parseAddrList(alloc, opt_bootstrap);
 
@@ -144,6 +159,9 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         .pack_cache_dir = opt_pack_cache,
         .actor = actor,
         .push_keys = push_keys,
+        .keyring_seq_store = keyring_seq_store,
+        .capability_file = if (map.get("GT_CAPABILITY_FILE")) |v| v else "",
+        .share_file = if (map.get("GT_SHARE_FILE")) |v| v else "",
     });
     try daemon_mod.attachPushPolicy(&d, push_keys);
     try d.dht.start();

@@ -187,7 +187,11 @@ fn refnameAllowed(name: []const u8) bool {
     return true;
 }
 
-fn repoNameAllowed(name: []const u8) bool {
+/// The public repo-name validation: one shared shape for every place
+/// a repository is named (push descriptors, capability URLs). A name
+/// must be 1..128 characters of `[A-Za-z0-9._-]`, not starting with a
+/// dot.
+pub fn repoNameAllowed(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
     if (name[0] == '.') return false;
     for (name) |c| {

@@ -31,6 +31,7 @@ const profile_mod = @import("profile.zig");
 const publish_mod = @import("publish.zig");
 const packdriver = @import("packdriver.zig");
 const metainfo_mod = @import("metainfo.zig");
+const privacy = @import("privacy.zig");
 
 pub const Options = struct {
     root: []const u8,
@@ -53,11 +54,67 @@ pub const Options = struct {
     /// Pusher allowlist (ed25519 pubkeys, T2): empty refuses every
     /// publication; attachPushPolicy builds the seeder from it.
     push_keys: []const [32]u8 = &.{},
+    /// Private-swarm inputs (M10, docs/PRIVATE-SWARMS.md). When set,
+    /// the file at `capability_file` replaces the export-ok marker for
+    /// its repository (presence alone would be refused as a plain
+    /// unmarked repo), and `share_file` names the shares list.
+    capability_file: []const u8 = "",
+    share_file: []const u8 = "",
+    /// Sequence store for the "keyring" namespace: its own file (and
+    /// its own key domain — sha1(pubkey(keeper_seed))), so a keyring
+    /// rotation can never burn a profile shard's sequence.
+    keyring_seq_store: ?*profile_mod.SeqStore = null,
 };
 
 pub const Repo = struct {
     dir: []u8,
 };
+
+/// One capability (private) repository, R1: the repository's entire
+/// public identity is derived from the capability secret; no commit
+/// sha is ever announced for it and it enters no profile. Entries are
+/// heap-owned (the rendezvous-keyed map stores pointers) and shared
+/// between the scan thread and serve threads under `mu`.
+pub const PrivateEntry = struct {
+    /// Owned repository directory.
+    repo_dir: []u8,
+    /// The capability secret S — and everything derives from it here.
+    secret: [privacy.secret_len]u8,
+    /// SHA-1("gittorrent/rendezvous" || S): announce target + the
+    /// peer-wire handshake infohash of the swarm.
+    rendezvous: [20]u8,
+    /// HMAC key for the R4 handshake proof.
+    wire_mac: [32]u8,
+    /// The keeper identity: signs the keyring item.
+    keeper_seed: [32]u8,
+    keeper_item_key: [20]u8,
+    /// Current content key (generation, per docs/PRIVATE-SWARMS.md).
+    generation: u32 = 1,
+    content_key: [32]u8,
+    /// Keyring state: last published seq and the shares mtime it was
+    /// built from (the republish gate).
+    keyring_seq: u64 = 0,
+    shares_ns: i96 = 0,
+    // Serve state (built on demand, all owned):
+    pack_path: ?[]u8 = null,
+    /// The sealed torrentMeta frame (flag 0x01 + ciphertext + tag).
+    sealed_meta: ?[]u8 = null,
+    /// The plaintext metainfo (piece hashes etc.), daemon-side only.
+    plain_meta: ?metainfo_mod.Metainfo = null,
+    plain_total: usize = 0,
+};
+
+pub fn freePrivateEntry(d: *Daemon, entry: *PrivateEntry) void {
+    const fs = Dir.cwd();
+    if (entry.pack_path) |p| {
+        fs.deleteFile(d.io, p) catch {};
+        d.alloc.free(p);
+    }
+    if (entry.sealed_meta) |m| d.alloc.free(m);
+    if (entry.plain_meta) |*m| m.free(d.alloc);
+    d.alloc.free(entry.repo_dir);
+    d.alloc.destroy(entry);
+}
 
 pub const Daemon = struct {
     alloc: std.mem.Allocator,
@@ -94,6 +151,9 @@ pub const Daemon = struct {
     actor_published: bool = false,
     /// The T2 write path (docs/PUSH-PATH.md); null = fetch-only.
     push_seeder: ?*publish_mod.Seeder = null,
+    /// Capability (private) repositories, keyed by their rendezvous
+    /// (R1): never announced by sha, never in a profile.
+    private_repos: std.AutoHashMapUnmanaged([20]u8, *PrivateEntry) = .empty,
     running: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
     started: bool = false,
@@ -123,8 +183,11 @@ pub const Daemon = struct {
         var it = self.announced.iterator();
         while (it.next()) |e| self.alloc.free(e.value_ptr.*);
         self.announced.deinit(self.alloc);
+        var pit = self.private_repos.iterator();
+        while (pit.next()) |e| freePrivateEntry(self, e.value_ptr.*);
+        self.private_repos.deinit(self.alloc);
         if (self.push_seeder) |s| self.alloc.destroy(s);
-        for (self.cache.items) |entry| {
+        for (self.cache.items) |*entry| {
             // The cache is regenerable: unlink what we created so a
             // stopped daemon leaves no stale pack files behind.
             Dir.cwd().deleteFile(self.io, entry.path) catch {};
@@ -241,6 +304,136 @@ fn exportedRepoDirs(d: *Daemon, out: *std.ArrayList([]u8)) !void {
 }
 
 const exported_marker_name = "git-daemon-export-ok";
+const capability_marker_name = "gittorrent-capability";
+const shares_file_name = "gittorrent-shares";
+
+/// True when the repo carries the capability marker (worktree form
+/// `dir/.git/gittorrent-capability`, bare form `dir/gittorrent-capability`).
+fn isCapability(d: *Daemon, dir: *Dir, name: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    const inner = std.fmt.bufPrint(&buf, "{s}/.git/{s}", .{ name, capability_marker_name }) catch return false;
+    _ = dir.statFile(d.io, inner, .{}) catch {
+        var bare_buf: [512]u8 = undefined;
+        const bare = std.fmt.bufPrint(&bare_buf, "{s}/{s}", .{ name, capability_marker_name }) catch return false;
+        _ = dir.statFile(d.io, bare, .{}) catch return false;
+        return true;
+    };
+    return true;
+}
+
+/// The repository directory an explicitly configured per-repo file
+/// (capability or shares) belongs to: the directory two levels up for
+/// the worktree form (`<repo>/.git/<file>`), one for bare
+/// (`<repo>.git/<file>`).
+fn envFileRepoDir(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |last_slash| {
+        const parent = path[0..last_slash];
+        if (std.mem.lastIndexOfScalar(u8, parent, '/')) |prev_slash| {
+            if (std.mem.eql(u8, parent[prev_slash + 1 ..], ".git")) {
+                return path[0..prev_slash];
+            }
+        }
+        return parent;
+    }
+    return path;
+}
+
+/// The capability marker path for a repo dir, when it exists — the
+/// conventional per-repo file, or the explicitly configured
+/// `GT_CAPABILITY_FILE` when it names this same repository.
+fn capabilityFileFor(d: *Daemon, repo_dir: []const u8, buf: []u8) ?[]const u8 {
+    if (d.opts.capability_file.len > 0 and
+        std.mem.eql(u8, envFileRepoDir(d.opts.capability_file), repo_dir))
+    {
+        return d.opts.capability_file;
+    }
+    const inner = std.fmt.bufPrint(buf, "{s}/.git/{s}", .{ repo_dir, capability_marker_name }) catch return null;
+    _ = Dir.cwd().statFile(d.io, inner, .{}) catch {
+        const bare = std.fmt.bufPrint(buf, "{s}/{s}", .{ repo_dir, capability_marker_name }) catch return null;
+        _ = Dir.cwd().statFile(d.io, bare, .{}) catch return null;
+        return bare;
+    };
+    return inner;
+}
+
+/// The shares file path for a repo dir (worktree form first, then
+/// bare), or the explicitly configured `GT_SHARE_FILE` when it names
+/// this same repository. Missing file = zero members, not an error.
+fn sharesFileFor(d: *Daemon, repo_dir: []const u8, buf: []u8) ?[]const u8 {
+    if (d.opts.share_file.len > 0 and
+        std.mem.eql(u8, envFileRepoDir(d.opts.share_file), repo_dir))
+    {
+        return d.opts.share_file;
+    }
+    const inner = std.fmt.bufPrint(buf, "{s}/.git/{s}", .{ repo_dir, shares_file_name }) catch return null;
+    _ = Dir.cwd().statFile(d.io, inner, .{}) catch {
+        const bare = std.fmt.bufPrint(buf, "{s}/{s}", .{ repo_dir, shares_file_name }) catch return null;
+        _ = Dir.cwd().statFile(d.io, bare, .{}) catch return null;
+        return bare;
+    };
+    return inner;
+}
+
+fn statMtimeNs(d: *Daemon, path: []const u8) i96 {
+    const st = Dir.cwd().statFile(d.io, path, .{}) catch return 0;
+    return st.mtime.nanoseconds;
+}
+
+/// Repo directories that carry the capability marker.
+fn privateRepoDirs(d: *Daemon, out: *std.ArrayList([]u8)) !void {
+    const fs = Dir.cwd();
+    var dir = try fs.openDir(d.io, d.opts.root, .{ .iterate = true });
+    defer dir.close(d.io);
+    var it = dir.iterate();
+    while (try it.next(d.io)) |entry| {
+        if (entry.kind != .directory) continue;
+        if (out.items.len >= 64) break; // bounded scan
+        const name = entry.name;
+        // A repo is a candidate only when it is a gitdir at all; the
+        // capability decision is `isCapability`.
+        const is_bare = std.mem.endsWith(u8, name, ".git") and
+            statFileExists(d, &dir, try joinName(d, name, "HEAD"));
+        if (!is_bare) {
+            var inner_buf: [256]u8 = undefined;
+            const inner = std.fmt.bufPrint(&inner_buf, "{s}/.git", .{name}) catch continue;
+            if (!statFileExists(d, &dir, inner)) continue;
+        }
+        if (!isCapability(d, &dir, name)) continue;
+        const full = try joinName(d, d.opts.root, name);
+        defer d.alloc.free(full);
+        try appendPrivateRepo(d, out, full);
+    }
+    // The operator may name a capability file directly. Worktree form
+    // `.../<repo>/.git/gittorrent-capability` points at `<repo>`;
+    // bare form `.../<repo>.git/gittorrent-capability` points at
+    // `<repo>.git`.
+    const cap = d.opts.capability_file;
+    if (cap.len > 0) {
+        if (std.mem.lastIndexOfScalar(u8, cap, '/')) |last_slash| {
+            const parent = cap[0..last_slash];
+            if (std.mem.lastIndexOfScalar(u8, parent, '/')) |prev_slash| {
+                const parent_base = parent[prev_slash + 1 ..];
+                const repo_dir = if (std.mem.eql(u8, parent_base, ".git"))
+                    cap[0..prev_slash] // worktree: drop the `.git`
+                else
+                    cap[0..last_slash]; // bare (or already a .git dir)
+                try appendPrivateRepo(d, out, repo_dir);
+            }
+        }
+    }
+}
+
+/// Adds `full` to `out` unless an equivalent directory is present.
+fn appendPrivateRepo(d: *Daemon, out: *std.ArrayList([]u8), full: []const u8) !void {
+    // The bound shared with the directory scan.
+    if (out.items.len >= 64) return;
+    for (out.items) |have| {
+        if (std.mem.eql(u8, have, full)) return;
+    }
+    const copy = try d.alloc.dupe(u8, full);
+    errdefer d.alloc.free(copy);
+    try out.append(d.alloc, copy);
+}
 
 pub fn ownPeerPortOf(d: *Daemon) u16 {
     return switch (d.server.socket.address) {
@@ -269,7 +462,13 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
         for (repo_dirs.items) |r| d.alloc.free(r);
         repo_dirs.deinit(d.alloc);
     }
+    var private_dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (private_dirs.items) |p| d.alloc.free(p);
+        private_dirs.deinit(d.alloc);
+    }
     try exportedRepoDirs(d, &repo_dirs);
+    try privateRepoDirs(d, &private_dirs);
 
     // Everything below lives in one per-call arena (element slices are
     // arena-backed, so only the arena frees — never the gpa).
@@ -281,6 +480,19 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
 
     var announced_n: usize = 0;
     for (repo_dirs.items) |repo_dir| {
+        // Conflicting visibility (a repo that carries BOTH markers):
+        // refuse with an explicit operator message, serve nothing,
+        // publish nothing.
+        var cap_buf: [1024]u8 = undefined;
+        if (capabilityFileFor(d, repo_dir, &cap_buf) != null) {
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "gt: refusing {s}: conflicting visibility (git-daemon-export-ok and gittorrent-capability); serving nothing\n",
+                .{repo_dir},
+            );
+            Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
+            continue;
+        }
         const refs = packdriver.lsRemote(d.alloc, d.io, repo_dir, ".") catch continue;
         defer {
             for (refs) |r| {
@@ -350,8 +562,19 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
             defer d.alloc.free(actor_result.shard_keys);
             defer d.alloc.free(actor_result.seqs);
             hex.encodeBytes20(&d.actor_key_hex, &actor_result.root_key);
-            d.actor_published = true;
+        d.actor_published = true;
         }
+    }
+
+    // Private (capability) repositories: announce the RENDEZVOUS, never
+    // a commit sha; publish nothing into any profile (R1); keep the
+    // keyring item current (R3).
+    for (private_dirs.items) |repo_dir| {
+        handlePrivateRepo(d, repo_dir) catch |e| {
+            var eb: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(&eb, "gt: private repo {s} failed: {any}\n", .{ repo_dir, e }) catch "gt: private repo failed\n";
+            Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
+        };
     }
     return announced_n;
 }
@@ -406,6 +629,200 @@ fn pushAdopted(seeder: *publish_mod.Seeder, updates: []const publish_mod.Update)
         _ = d.dht.announcePeer(sha20, own_peer) catch 0;
     }
     _ = scanAndAnnounce(d) catch 0;
+}
+
+// ---------------------------------------------------------------------------
+// Capability (private) repositories — R1 announce + R3 keyring
+// ---------------------------------------------------------------------------
+
+/// One private repository per scan gate: load the capability, announce
+/// its rendezvous (never a sha), and run the keyring publish gate.
+pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
+    var cap_buf: [1024]u8 = undefined;
+    // The conflict rule applies to the private side as well: a repo
+    // with both markers is refused in both directions.
+    var exported_buf: [1024]u8 = undefined;
+    {
+        const public_marker = std.fmt.bufPrint(&exported_buf, "{s}/.git/git-daemon-export-ok", .{repo_dir}) catch return;
+        const is_public = blk: {
+            if (Dir.cwd().statFile(d.io, public_marker, .{})) |_| break :blk true else |_| {}
+            var b2: [1024]u8 = undefined;
+            const bare = std.fmt.bufPrint(&b2, "{s}/git-daemon-export-ok", .{repo_dir}) catch break :blk false;
+            if (Dir.cwd().statFile(d.io, bare, .{})) |_| break :blk true else |_| {}
+            break :blk false;
+        };
+        if (is_public) {
+            var arena_state = std.heap.ArenaAllocator.init(d.alloc);
+            defer arena_state.deinit();
+            const msg = std.fmt.allocPrint(arena_state.allocator(), "gt: refusing {s}: conflicting visibility (git-daemon-export-ok and gittorrent-capability); serving nothing\n", .{repo_dir}) catch return;
+            Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
+            return;
+        }
+    }
+    const cap_path = capabilityFileFor(d, repo_dir, &cap_buf) orelse return;
+    var secret: [privacy.secret_len]u8 = undefined;
+    if (!readCapabilitySecret(d, cap_path, &secret)) {
+        var eb: [192]u8 = undefined;
+        const msg = std.fmt.bufPrint(&eb, "gt: refusing {s}: capability file must be exactly 32 raw bytes\n", .{repo_dir}) catch "gt: malformed capability file\n";
+        Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
+        return;
+    }
+
+    const rend = privacy.rendezvous(&secret);
+    const wire_mac = privacy.wireMac(&secret);
+    const keeper_seed = privacy.keeperSeed(&secret);
+    const keeper_item_key = privacy.keeperItemKey(&keeper_seed);
+    const content_key = try privacy.contentKey(&secret, 1); // generation 1 here
+
+    // Insert or refresh the entry (under mu; the serve threads read it).
+    var pe: *PrivateEntry = undefined;
+    {
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
+        if (d.private_repos.get(rend)) |existing| {
+            pe = existing;
+        } else {
+            pe = try addPrivateEntry(d, repo_dir, secret, rend, wire_mac, keeper_seed, keeper_item_key, content_key);
+            d.private_repos.put(d.alloc, pe.rendezvous, pe) catch {
+                freePrivateEntry(d, pe);
+                return error.OutOfMemory;
+            };
+        }
+    }
+
+    // R1: the private announce says only "this swarm has a seeder";
+    // announce_peer(rendezvous, port), no payload, no sha.
+    _ = d.dht.announcePeer(rend, ownPeerPortOf(d)) catch 0;
+
+    // R3 keyring gate: publish when the shares file mtime changed or
+    // nothing was published yet (covers the zero-members item).
+    try keyringPublish(d, pe);
+}
+
+fn addPrivateEntry(
+    d: *Daemon,
+    repo_dir: []const u8,
+    secret: [privacy.secret_len]u8,
+    rend: [20]u8,
+    wire_mac: [32]u8,
+    keeper_seed: [32]u8,
+    keeper_item_key: [20]u8,
+    content_key: [32]u8,
+) !*PrivateEntry {
+    const pe = try d.alloc.create(PrivateEntry);
+    errdefer d.alloc.destroy(pe);
+    pe.* = .{
+        .repo_dir = try d.alloc.dupe(u8, repo_dir),
+        .secret = secret,
+        .rendezvous = rend,
+        .wire_mac = wire_mac,
+        .keeper_seed = keeper_seed,
+        .keeper_item_key = keeper_item_key,
+        .content_key = content_key,
+    };
+    return pe;
+}
+
+/// Reads the raw 32-byte capability. Wrong length is a refusal, never
+/// a truncation.
+fn readCapabilitySecret(d: *Daemon, path: []const u8, out: *[privacy.secret_len]u8) bool {
+    const f = Dir.cwd().openFile(d.io, path, .{ .mode = .read_only }) catch return false;
+    defer f.close(d.io);
+    var buf: [256]u8 = undefined;
+    var r = f.reader(d.io, &buf);
+    const got = r.interface.allocRemaining(d.alloc, .limited(1024)) catch return false;
+    defer d.alloc.free(got);
+    if (got.len != privacy.secret_len) return false;
+    @memcpy(out, got[0..privacy.secret_len]);
+    return true;
+}
+
+/// Loads the members list; a missing file is zero members (the
+/// unshared private swarm), malformed lines are skipped.
+fn loadShares(d: *Daemon, repo_dir: []const u8, arena: std.mem.Allocator) ![]const [32]u8 {
+    var buf: [1024]u8 = undefined;
+    const path = sharesFileFor(d, repo_dir, &buf) orelse return &.{};
+    const meta = Dir.cwd().statFile(d.io, path, .{}) catch return &.{};
+    if (meta.size == 0) return &.{};
+    const f = Dir.cwd().openFile(d.io, path, .{ .mode = .read_only }) catch return &.{};
+    defer f.close(d.io);
+    var read_buf: [4096]u8 = undefined;
+    var r = f.reader(d.io, &read_buf);
+    const bytes = r.interface.allocRemaining(arena, .limited(256 * 1024)) catch return &.{};
+    return privacy.parseShares(arena, bytes) catch &.{};
+}
+
+/// Publishes the keyring item (R3) when needed: value =
+/// `{"version","generation","wrapped":[...],"rotated"}` signed by the
+/// keeper identity, stored at sha1(pubkey(keeper_seed)) with
+/// sequences from the per-namespace SeqStore. The wraps are fresh per
+/// publish (new ephemerals, never derived from the capability).
+fn keyringPublish(d: *Daemon, pe: *PrivateEntry) !void {
+    var arena_state = std.heap.ArenaAllocator.init(d.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The gate: mtime of the shares file (0 when absent; then zero
+    // members, and the item publishes with an empty wraps list so a
+    // first member can start immediately).
+    var buf: [1024]u8 = undefined;
+    var mtime_ns: i96 = 0;
+    const shares_path = sharesFileFor(d, pe.repo_dir, &buf);
+    if (shares_path) |p| mtime_ns = statMtimeNs(d, p);
+
+    {
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
+        if (pe.keyring_seq != 0 and pe.shares_ns == mtime_ns) return;
+    }
+
+    const members = try loadShares(d, pe.repo_dir, arena);
+    const wraps = try privacy.wrapKey(arena, d.io, &pe.content_key, members);
+    const rotated = try iso8601Timestamp(arena, d.io);
+    const value = try privacy.encodeKeyringValue(arena, pe.generation, wraps, rotated);
+    const keeper = privacy.keeperKeyPair(&pe.keeper_seed);
+    const pub_bytes = keeper.public_key.toBytes();
+
+    const seq_store = d.opts.keyring_seq_store orelse d.opts.seq_store;
+    const seq = seq_store.claim(&pe.keeper_item_key);
+    var scratch: [privacy.keyring_value_max + 32]u8 = undefined;
+    const sig = try bep44.signSeqValue(&keeper, seq, value, &scratch);
+    _ = d.dht.putItem(&pub_bytes, seq, value, &sig) catch |e| {
+        // A DHT rejection is operator-visible; the local copy is
+        // already stored, and the next gate retries with a new seq.
+        var eb: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&eb, "gt: keyring publish failed: {any}\n", .{e}) catch "gt: keyring publish failed\n";
+        Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
+        return e;
+    };
+    seq_store.record(&pe.keeper_item_key, seq) catch {};
+    {
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
+        pe.keyring_seq = seq;
+        pe.shares_ns = mtime_ns;
+    }
+}
+
+/// RFC 3339 / ISO-8601 UTC timestamp for the `rotated` field.
+fn iso8601Timestamp(arena: std.mem.Allocator, io: Io) ![]const u8 {
+    const secs = Io.Timestamp.now(io, .awake).toSeconds();
+    const days: i64 = @divFloor(secs, 86_400);
+    const day_secs: u32 = @intCast(secs - days * 86_400);
+    const ed = std.time.epoch.EpochDay{ .day = @intCast(@max(days, 0)) };
+    const year_day = ed.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const hour: u32 = day_secs / 3600;
+    const minute: u32 = (day_secs % 3600) / 60;
+    const second: u32 = day_secs % 60;
+    return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        hour,
+        minute,
+        second,
+    });
 }
 
 fn seqNext(key: *const [20]u8, ctx: ?*anyopaque) u64 {
@@ -788,4 +1205,189 @@ fn selfIp(d: *Daemon) dht_mod.Addr {
         .ip4 => |a| .{ .ip = a.bytes, .port = a.port },
         .ip6 => .{ .ip = .{ 0, 0, 0, 0 }, .port = ownPeerPortOf(d) },
     };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn runGit(alloc: std.mem.Allocator, io: Io, argv: []const []const u8) !void {
+    const res = try std.process.run(alloc, io, .{ .argv = argv });
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    try checkTermGit(res.term);
+}
+
+fn checkTermGit(term: std.process.Child.Term) !void {
+    switch (term) {
+        .exited => |code| if (code != 0) return error.GitFailed,
+        else => return error.GitFailed,
+    }
+}
+
+fn gitRepoFixture(alloc: std.mem.Allocator, io: Io, root: []const u8, name: []const u8, marker: []const u8) !void {
+    var path_buf: [512]u8 = undefined;
+    var argv_buf: [512]u8 = undefined;
+    const repo = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ root, name });
+    try runGit(alloc, io, &.{ "git", "init", "-q", repo });
+    try runGit(alloc, io, &.{ "git", "-C", repo, "config", "user.email", "t@example.com" });
+    try runGit(alloc, io, &.{ "git", "-C", repo, "config", "user.name", "t" });
+    const file_path = try std.fmt.bufPrint(&argv_buf, "{s}/f.txt", .{repo});
+    const fs = Dir.cwd();
+    {
+        const f = try fs.createFile(io, file_path, .{ .truncate = true });
+        defer f.close(io);
+        try Io.File.writeStreamingAll(f, io, marker);
+    }
+    try runGit(alloc, io, &.{ "git", "-C", repo, "add", "f.txt" });
+    try runGit(alloc, io, &.{ "git", "-C", repo, "commit", "-qm", "m10 seed" });
+}
+
+// The capability seam: a private repo announces its rendezvous and
+// publishes the gen-1 keyring (member wraps decrypt to the derived
+// content key), announces no commit sha, enters no profile, and a
+// repo with BOTH markers is refused outright.
+test "capability repo: rendezvous announce, gen-1 keyring, no sha, conflict refused" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var dir_buf: [64]u8 = undefined;
+    var rnd: [6]u8 = undefined;
+    io.random(&rnd);
+    var hexs: [12]u8 = undefined;
+    const digits = "0123456789abcdef";
+    for (rnd, 0..) |b, i| {
+        hexs[i * 2] = digits[b >> 4];
+        hexs[i * 2 + 1] = digits[b & 0xf];
+    }
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "tmp-m10-{s}", .{hexs[0..10]});
+    const fs = Dir.cwd();
+    fs.createDirPath(io, name) catch {};
+    const root = try alloc.dupe(u8, name);
+    defer alloc.free(root);
+    try fs.createDirPath(io, root);
+    defer fs.deleteTree(io, root) catch {};
+
+    // The public repo (export marker), the private repo (capability +
+    // one member), and a conflicting repo (BOTH markers).
+    try gitRepoFixture(alloc, io, root, "pub", "pub fixture\n");
+    try gitRepoFixture(alloc, io, root, "priv", "priv fixture\n");
+    try gitRepoFixture(alloc, io, root, "conflict", "conflict fixture\n");
+    try fs.createDirPath(io, try std.fmt.bufPrint(&dir_buf, "{s}/pub/.git", .{root}));
+    {
+        const f = try fs.createFile(io, try std.fmt.bufPrint(&dir_buf, "{s}/pub/.git/git-daemon-export-ok", .{root}), .{ .truncate = true });
+        defer f.close(io);
+    }
+    const test_secret = [_]u8{0x51} ** privacy.secret_len;
+    {
+        const f = try fs.createFile(io, try std.fmt.bufPrint(&dir_buf, "{s}/priv/.git/gittorrent-capability", .{root}), .{ .truncate = true });
+        defer f.close(io);
+        try Io.File.writeStreamingAll(f, io, &test_secret);
+        // One member: the X25519 key of a fixed actor seed (0x77).
+        const member = try privacy.x25519FromEd25519Seed(&[_]u8{0x77} ** 32);
+        var line: [privacy.share_line_len]u8 = undefined;
+        privacy.shareLine(&line, &member.public_key);
+        const f2 = try fs.createFile(io, try std.fmt.bufPrint(&dir_buf, "{s}/priv/.git/gittorrent-shares", .{root}), .{ .truncate = true });
+        defer f2.close(io);
+        try Io.File.writeStreamingAll(f2, io, &line);
+    }
+    {
+        const f = try fs.createFile(io, try std.fmt.bufPrint(&dir_buf, "{s}/conflict/.git/gittorrent-capability", .{root}), .{ .truncate = true });
+        defer f.close(io);
+        try Io.File.writeStreamingAll(f, io, &test_secret);
+        const f2 = try fs.createFile(io, try std.fmt.bufPrint(&dir_buf, "{s}/conflict/.git/git-daemon-export-ok", .{root}), .{ .truncate = true });
+        defer f2.close(io);
+    }
+
+    // The private repo's HEAD sha, to prove no sha is announced for it.
+    var priv_sha: [40]u8 = undefined;
+    {
+        var path_buf: [512]u8 = undefined;
+        const repo = try std.fmt.bufPrint(&path_buf, "{s}/priv", .{root});
+        const res = try std.process.run(alloc, io, .{ .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" } });
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        @memcpy(&priv_sha, res.stdout[0..40]);
+    }
+    var conflict_sha: [40]u8 = priv_sha; // placeholder; fixed below
+    {
+        var path_buf: [512]u8 = undefined;
+        const repo = try std.fmt.bufPrint(&path_buf, "{s}/conflict", .{root});
+        const res = try std.process.run(alloc, io, .{ .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" } });
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        @memcpy(&conflict_sha, res.stdout[0..40]);
+    }
+
+    var identity = bep44.Identity{ .master_seed = [_]u8{5} ** 32 };
+    var store = profile_mod.SeqStore.init(alloc, io, try std.fmt.bufPrint(&dir_buf, "{s}/seqs", .{root}));
+    defer store.map.deinit(alloc);
+    var keyring_store = profile_mod.SeqStore.init(alloc, io, try std.fmt.bufPrint(&dir_buf, "{s}/seqs.keyring", .{root}));
+    defer keyring_store.map.deinit(alloc);
+
+    var d = try Daemon.init(alloc, io, .{
+        .root = root,
+        .identity = &identity,
+        .seq_store = &store,
+        .keyring_seq_store = &keyring_store,
+        .pack_cache_dir = try std.fmt.allocPrint(alloc, "{s}/packs", .{root}),
+    });
+    defer d.deinit();
+    defer alloc.free(d.opts.pack_cache_dir);
+    try d.dht.start();
+    _ = try scanAndAnnounce(&d);
+
+    // R1: the private repo's entry exists under its rendezvous.
+    const secret = test_secret;
+    const rend = privacy.rendezvous(&secret);
+    d.mu.lockUncancelable(io);
+    const pe = d.private_repos.get(rend);
+    d.mu.unlock(io);
+    try testing.expect(pe != null);
+
+    // R1: no commit sha of the private or the conflicting repo was
+    // announced; the public repo's sha is.
+    d.mu.lockUncancelable(io);
+    const priv_announced = d.announced.contains(priv_sha);
+    const conflict_announced = d.announced.contains(conflict_sha);
+    d.mu.unlock(io);
+    try testing.expect(!priv_announced);
+    try testing.expect(!conflict_announced);
+    // The public repo contributes exactly one announced sha (its
+    // HEAD and its only branch are the same commit).
+    try testing.expectEqual(@as(usize, 1), d.announced.count());
+
+    // R3: the keyring item is where derivation puts it, at generation
+    // 1, and the member unwrap recovers the derived content key.
+    const keeper_seed = privacy.keeperSeed(&secret);
+    const item_key = privacy.keeperItemKey(&keeper_seed);
+    const item = (try d.dht.getItem(&item_key)) orelse return error.TestUnexpectedResult;
+    defer bep44.freeItem(item, d.dht.alloc);
+    try testing.expectEqual(@as(u64, 1), item.seq);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const payload = try privacy.parseKeyringValue(arena_state.allocator(), item.v);
+    try testing.expectEqual(@as(u32, 1), payload.generation);
+    try testing.expectEqual(@as(usize, 1), payload.wraps.len); // exactly the listed member
+    const member = try privacy.x25519FromEd25519Seed(&[_]u8{0x77} ** 32);
+    const recovered = try privacy.unwrapKey(payload.wraps, &member.secret_key);
+    try testing.expectEqualSlices(u8, &try privacy.contentKey(&secret, 1), &recovered);
+
+    // A fixed non-member fails closed on the published item.
+    const outsider = try privacy.x25519FromEd25519Seed(&[_]u8{0x99} ** 32);
+    try testing.expectError(error.NoWrapOpens, privacy.unwrapKey(payload.wraps, &outsider.secret_key));
+
+    // The conflicting repo is in neither map (refused entirely).
+    d.mu.lockUncancelable(io);
+    var it = d.private_repos.valueIterator();
+    var refused_everywhere = true;
+    while (it.next()) |entry| {
+        if (std.mem.endsWith(u8, entry.*.repo_dir, "conflict")) refused_everywhere = false;
+    }
+    d.mu.unlock(io);
+    try testing.expect(refused_everywhere);
 }
