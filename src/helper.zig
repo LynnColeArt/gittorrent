@@ -193,6 +193,7 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
     defer if (node) |n| {
         n.stop();
         n.deinit();
+        alloc.destroy(n);
     };
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);

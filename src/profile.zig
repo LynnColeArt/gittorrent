@@ -252,8 +252,8 @@ pub fn publishProfile(
 /// Fetches a sharded profile starting at the shard-0 item key,
 /// verifying every shard's signature, and concatenating the
 /// `repositories` maps. `max_pages` bounds the chain walk.
-/// Everything returned aliases `alloc` — pass an arena-backed
-/// allocator and free the arena afterwards.
+/// Everything returned aliases the caller's arena allocator. Items come
+/// from the node's own allocator and are released with it.
 pub fn fetchProfile(
     node: *dht_mod.Dht,
     allocator: std.mem.Allocator,
@@ -269,7 +269,7 @@ pub fn fetchProfile(
     var page: usize = 0;
     while (page < max_pages) : (page += 1) {
         const item = (try node.getItem(&key)) orelse break;
-        defer bep44.freeItem(item, allocator);
+        defer bep44.freeItem(item, node.alloc);
         const parsed = bencode.decode(arena, item.v) catch break;
         const shard_val = dictGet(parsed, "shard") orelse break;
         if (shard_val != .int or shard_val.int != page) break;
