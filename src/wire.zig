@@ -83,6 +83,7 @@ pub const ConnError = net.IpAddress.ConnectError || bencode.EncodeError || std.m
     ProtocolMalformed,
     SizeLimit,
     HashMismatch,
+    SinkFailed,
 };
 
 /// Git commit SHA in GitTorrent's wire form: 40 lowercase hex chars.
@@ -743,22 +744,37 @@ pub fn requestPackTorrent(
     return out_ih;
 }
 
-pub fn requestPack(
+/// Receiver for pack bytes: the pack travels as verified pieces (the
+/// torrent path) or bounded chunks (the legacy direct stream), always
+/// in order. The stage-2 fetcher streams to disk through this — no
+/// caller needs the whole pack in memory.
+pub const PackSink = struct {
+    ctx: *anyopaque,
+    /// Appends the next in-order run of pack bytes.
+    bytes: *const fn (ctx: *anyopaque, data: []const u8) error{SinkFailed}!void,
+};
+
+/// Sends `ask` for `sha_hex` and streams the pack into `sink`. The
+/// torrent path runs the piece engine (`torrentDownloadCore`) into the
+/// sink per verified piece and answers no terminator (null); the legacy
+/// direct path verifies the terminator's sha1/size incrementally before
+/// returning. `max_pack_bytes` bounds the legacy stream only — torrent
+/// packs are bounded by metainfo (and disk), not by this process's RAM.
+pub fn requestPackInto(
     self: *Conn,
     sha_hex: *const [hex_len]u8,
-    out: *std.ArrayList(u8),
-) ConnError!void {
+    sink: PackSink,
+) ConnError!?PackEnd {
     var arena_state = std.heap.ArenaAllocator.init(self.alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     try self.sendGittorrent(arena, try askPayload(arena, sha_hex));
 
-    var expected_bytes: ?usize = null;
-    var expected_sha1_hex: ?[hex_len]u8 = null;
+    var received: usize = 0;
+    var sha1_state = std.crypto.hash.Sha1.init(.{});
     var replied = false;
-    var done = false;
-    while (!done) {
+    while (true) {
         // Same first-reply window as requestPackTorrent: the seeder
         // may build the pack before answering (disk-backed build).
         const frame = try self.readFrame(arena, if (replied) self.cfg.msg_timeout_ms else self.cfg.first_reply_timeout_ms);
@@ -773,43 +789,74 @@ pub fn requestPack(
         if (dictStr(envelope, "infoHash")) |ih_str| {
             // M6 path: the seeder pointed us at a real torrent; open a
             // second connection to the same peer with that infohash and
-            // run the piece engine.
+            // run the piece engine straight into the sink. The core
+            // hands pieces over in index order, so the adapter is a
+            // pure append to the same stream the legacy path appends to.
             if (ih_str.len != hex_len) return error.ProtocolMalformed;
             if (self.peer_addr == null) return error.NotSupported;
             var pack_ih: [id_len]u8 = undefined;
             hexDecode(&pack_ih, ih_str) catch return error.ProtocolMalformed;
-            const data = try torrentDownload(self.alloc, self.io, self.peer_addr.?, &pack_ih, self.cfg.msg_timeout_ms);
-            defer self.alloc.free(data);
-            try out.appendSlice(self.alloc, data);
-            return;
+            const Append = struct {
+                sink: *const PackSink,
+                appended: usize = 0,
+
+                fn writeAt(ctx: *anyopaque, offset: usize, bytes: []const u8) error{SinkFailed}!void {
+                    const a: *@This() = @ptrCast(@alignCast(ctx));
+                    if (offset != a.appended) return error.SinkFailed;
+                    a.sink.bytes(a.sink.ctx, bytes) catch return error.SinkFailed;
+                    a.appended += bytes.len;
+                }
+            };
+            var adapter = Append{ .sink = &sink };
+            try torrentDownloadCore(self.alloc, self.io, self.peer_addr.?, &pack_ih, self.cfg.msg_timeout_ms, .{ .ctx = &adapter, .writeAt = Append.writeAt });
+            return null;
         }
         if (dictGet(envelope, "pack")) |chunk| {
             if (chunk != .str) return error.ProtocolMalformed;
-            if (out.items.len + chunk.str.len > self.cfg.max_pack_bytes) return error.SizeLimit;
-            try out.appendSlice(self.alloc, chunk.str);
+            if (received + chunk.str.len > self.cfg.max_pack_bytes) return error.SizeLimit;
+            sink.bytes(sink.ctx, chunk.str) catch return error.SinkFailed;
+            sha1_state.update(chunk.str);
+            received += chunk.str.len;
         } else if (dictGet(envelope, "packEnd")) |end| {
             if (end != .dict) return error.ProtocolMalformed;
             const sha1_hex = dictStr(end, "sha1") orelse return error.ProtocolMalformed;
-            var expected: [hex_len]u8 = undefined;
             if (sha1_hex.len != hex_len) return error.ProtocolMalformed;
+            var expected: [hex_len]u8 = undefined;
             @memcpy(&expected, sha1_hex);
-            expected_sha1_hex = expected;
             const size_val = dictGet(end, "size") orelse return error.ProtocolMalformed;
             if (size_val != .int or size_val.int < 0) return error.ProtocolMalformed;
-            expected_bytes = @intCast(size_val.int);
-            done = true;
+            const expected_size: usize = @intCast(size_val.int);
+            if (received != expected_size) return error.SizeLimit;
+            var digest: [id_len]u8 = undefined;
+            sha1_state.final(&digest);
+            var got_hex: [hex_len]u8 = undefined;
+            hexEncode(&got_hex, &digest);
+            if (!std.mem.eql(u8, &got_hex, &expected)) return error.HashMismatch;
+            return .{ .sha1_hex = expected, .size = expected_size };
         } else {
             // Unknown gittorrent key: upstream ignores extras; so do we.
         }
         _ = arena_state.reset(.retain_capacity);
     }
+    return null;
+}
 
-    if (out.items.len != expected_bytes.?) return error.SizeLimit;
-    var digest: [id_len]u8 = undefined;
-    std.crypto.hash.Sha1.hash(out.items, &digest, .{});
-    var got_hex: [hex_len]u8 = undefined;
-    hexEncode(&got_hex, &digest);
-    if (!std.mem.eql(u8, &got_hex, &expected_sha1_hex.?)) return error.HashMismatch;
+pub fn requestPack(
+    self: *Conn,
+    sha_hex: *const [hex_len]u8,
+    out: *std.ArrayList(u8),
+) ConnError!void {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+
+        fn bytes(ctx: *anyopaque, data: []const u8) error{SinkFailed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.out.appendSlice(c.alloc, data) catch return error.SinkFailed;
+        }
+    };
+    var c = Ctx{ .alloc = self.alloc, .out = out };
+    _ = try requestPackInto(self, sha_hex, .{ .ctx = &c, .bytes = Ctx.bytes });
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,17 +1404,27 @@ pub fn serveTorrentConn(
     }
 }
 
-/// FETCHER side of the pack torrent: downloads all pieces of the
-/// torrent identified by `pack_infohash` from the same peer address
-/// the original rendezvous connection used, verifying every piece's
-/// sha1 against the metainfo before accepting it.
-pub fn torrentDownload(
+/// Destination for one pack torrent download: verified pieces land at
+/// their pack offset (`r0`), in index order (single-peer conns deliver
+/// in order). Stage-2 fetchers stream to disk; tests and small flows
+/// use the RAM wrapper.
+pub const PieceWriter = struct {
+    ctx: *anyopaque,
+    writeAt: *const fn (ctx: *anyopaque, offset: usize, bytes: []const u8) error{SinkFailed}!void,
+};
+
+/// Fetcher side of the pack torrent: connects to `peer_addr`, fetches
+/// metainfo via `requestMeta`, and downloads every piece, verifying
+/// each piece's sha1 against the metainfo before handing it to `w`.
+/// Memory cost is one piece buffer (+ metainfo), whatever the pack.
+pub fn torrentDownloadCore(
     alloc: std.mem.Allocator,
     io: Io,
     peer_addr: dht_mod.Addr,
     pack_infohash: *const [id_len]u8,
     timeout_ms: u64,
-) ConnError![]u8 {
+    w: PieceWriter,
+) ConnError!void {
     var conn = try Conn.dial(alloc, io, .{ .msg_timeout_ms = timeout_ms }, peer_addr, pack_infohash.*);
     defer conn.close();
 
@@ -1431,15 +1488,19 @@ pub fn torrentDownload(
     const n_pieces = pieces_field.str.len / 20;
     if (n_pieces != (total_len + piece_len - 1) / piece_len) return error.ProtocolMalformed;
 
-    const result = try alloc.alloc(u8, total_len);
-    errdefer alloc.free(result);
+    // One piece-sized landing buffer; pieces stream to `w` at their
+    // pack offset as soon as they verify.
+    const piece_recv = try alloc.alloc(u8, piece_len);
+    defer alloc.free(piece_recv);
+    var expected_piece: usize = 0; // first piece with outstanding blocks
+    var piece_have: usize = 0; // bytes of expected_piece received
 
     // Pipelined retrieval. Requests are BLOCKS within pieces (<= 16 KiB
     // each, the ordinary BT client convention — a whole-piece request
     // would blow the 64 KiB frame cap as soon as pieceLenFor grows the
-    // pieces past it). The seeder answers frames in order, so the first
-    // completion of a piece is its last block; matching by (index,
-    // begin) keeps that an implementation detail, not a promise.
+    // pieces past it). The seeder answers frames in order, so pieces
+    // complete in index order; the in-order checks below are the
+    // protocol promise this implementation relies on, stated outright.
     const done = try alloc.alloc(bool, n_pieces);
     defer alloc.free(done);
     @memset(done, false);
@@ -1493,28 +1554,94 @@ pub fn torrentDownload(
                 const p_idx: usize = std.mem.readInt(u32, f.payload[0..4], .big);
                 const p_begin: usize = std.mem.readInt(u32, f.payload[4..8], .big);
                 const chunk = f.payload[8..];
-                if (p_idx >= n_pieces or done[p_idx]) continue;
+                // Every delivered piece reply counts against the window,
+                // duplicates included (the counter exists to throttle
+                // request emission, not to grade the peer).
+                blocks_received += 1;
+                if (p_idx >= n_pieces) continue;
+                if (done[p_idx]) continue; // duplicate for a finished piece
+                if (p_idx != expected_piece) {
+                    if (p_idx < expected_piece) continue; // old duplicate
+                    return error.ProtocolMalformed; // out-of-order piece
+                }
                 const r0 = p_idx * piece_len;
                 const r1 = @min(r0 + piece_len, total_len);
                 if (p_begin % pack_block_len != 0 or p_begin + chunk.len > r1 - r0) {
                     return error.ProtocolMalformed;
                 }
-                @memcpy(result[r0 + p_begin .. r0 + p_begin + chunk.len], chunk);
-                blocks_received += 1;
-                if (r0 + p_begin + chunk.len != r1) continue; // piece not complete yet
+                if (p_begin != piece_have) {
+                    if (p_begin < piece_have) continue; // duplicate block
+                    return error.ProtocolMalformed; // hole: in-order broken
+                }
+                @memcpy(piece_recv[p_begin..][0..chunk.len], chunk);
+                piece_have += chunk.len;
+                if (piece_have != r1 - r0) continue; // piece not complete yet
                 var h: [20]u8 = undefined;
-                std.crypto.hash.Sha1.hash(result[r0..r1], &h, .{});
+                std.crypto.hash.Sha1.hash(piece_recv[0..piece_have], &h, .{});
                 const want = pieces_field.str[p_idx * 20 ..][0..20];
                 if (!std.mem.eql(u8, &h, want)) {
                     return error.HashMismatch;
                 }
+                // Verified piece: hand it downstream at its pack offset.
+                w.writeAt(w.ctx, r0, piece_recv[0..piece_have]) catch return error.SinkFailed;
                 done[p_idx] = true;
+                expected_piece += 1;
+                piece_have = 0;
                 remaining -= 1;
             },
             else => {},
         }
     }
-    return result;
+}
+
+/// RAM convenience wrapper: the whole pack in one owned allocation.
+/// The streaming path (disk sink) is the honest fetch; this stays for
+/// tests and tiny flows.
+pub fn torrentDownload(
+    alloc: std.mem.Allocator,
+    io: Io,
+    peer_addr: dht_mod.Addr,
+    pack_infohash: *const [id_len]u8,
+    timeout_ms: u64,
+) ConnError![]u8 {
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        list: std.ArrayList(u8) = .empty,
+
+        fn writeAt(ctx: *anyopaque, offset: usize, bytes: []const u8) error{SinkFailed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            // Streamed core hands pieces over in index order; the RAM
+            // sink is therefore a pure append.
+            if (offset != c.list.items.len) return error.SinkFailed;
+            c.list.appendSlice(c.alloc, bytes) catch return error.SinkFailed;
+        }
+    };
+    var c = Ctx{ .alloc = alloc };
+    errdefer c.list.deinit(alloc);
+    try torrentDownloadCore(alloc, io, peer_addr, pack_infohash, timeout_ms, .{ .ctx = &c, .writeAt = Ctx.writeAt });
+    return c.list.toOwnedSlice(alloc);
+}
+
+/// Disk sink: verified pieces land in `file` at their pack offset.
+pub fn torrentDownloadInto(
+    alloc: std.mem.Allocator,
+    io: Io,
+    peer_addr: dht_mod.Addr,
+    pack_infohash: *const [id_len]u8,
+    timeout_ms: u64,
+    file: Io.File,
+) ConnError!void {
+    const Ctx = struct {
+        io: Io,
+        file: Io.File,
+
+        fn writeAt(ctx: *anyopaque, offset: usize, bytes: []const u8) error{SinkFailed}!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.file.writePositionalAll(c.io, bytes, offset) catch return error.SinkFailed;
+        }
+    };
+    var c = Ctx{ .io = io, .file = file };
+    try torrentDownloadCore(alloc, io, peer_addr, pack_infohash, timeout_ms, .{ .ctx = &c, .writeAt = Ctx.writeAt });
 }
 
 // ---------------------------------------------------------------------------
@@ -1738,17 +1865,30 @@ test "pack torrent: serving preads straight from the pack file" {
     var serve_result: ?ConnError = null;
     const server_thread = try std.Thread.spawn(.{}, acceptServeTorrentFile, .{ io, alloc, &server, pack_ih, &fsrc, &serve_result });
 
-    const received = torrentDownload(alloc, io, .{ .ip = .{ 127, 0, 0, 1 }, .port = port }, &pack_ih, 5_000) catch |e| {
-        server_thread.join();
-        return e;
-    };
-    defer alloc.free(received);
+    // Download through the disk sink: verified pieces stream into a
+    // real file, then the file must equal the pack byte for byte.
+    const recv_path = try std.fmt.allocPrint(alloc, "{s}/gt-recv.pack", .{dir_name});
+    defer alloc.free(recv_path);
+    {
+        const recv_file = try fs.createFile(io, recv_path, .{ .truncate = true });
+        defer recv_file.close(io);
+        torrentDownloadInto(alloc, io, .{ .ip = .{ 127, 0, 0, 1 }, .port = port }, &pack_ih, 5_000, recv_file) catch |e| {
+            server_thread.join();
+            return e;
+        };
+    }
+    {
+        const rf = try fs.openFile(io, recv_path, .{ .mode = .read_only });
+        defer rf.close(io);
+        var rr = rf.reader(io, &.{});
+        const received = try rr.interface.allocRemaining(alloc, .limited(pack.len + 1));
+        defer alloc.free(received);
+        try testing.expectEqualSlices(u8, pack, received);
+    }
     server_thread.join();
     if (serve_result) |e| {
         if (e != error.Closed) return e;
     }
-
-    try testing.expectEqualSlices(u8, pack, received);
 }
 
 test "ut_metadata: a magnet-only client fetches the metainfo (BEP 9)" {

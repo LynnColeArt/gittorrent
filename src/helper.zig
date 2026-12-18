@@ -136,22 +136,12 @@ fn fetchSha(
         const dest_addr = dht_mod.Addr{ .ip = peer.addr.ip, .port = peer.addr.port };
         var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, dest_addr, sha20) catch continue;
         defer conn.close();
-        var pack: std.ArrayList(u8) = .empty;
-        defer pack.deinit(alloc);
-        wire.requestPack(&conn, sha_hex[0..hex_len], &pack) catch |e| {
-            // Remote-helper stderr is operator-visible (git passes it
-            // through); a masked failure here cost a debugging session.
-            var eb: [96]u8 = undefined;
-            const line = std.fmt.bufPrint(&eb, "gt-helper: peer {d}.{d}.{d}.{d}:{d} failed: {any}\n", .{
-                peer.addr.ip[0], peer.addr.ip[1], peer.addr.ip[2], peer.addr.ip[3], peer.addr.port, e,
-            }) catch "gt-helper: peer failed\n";
-            Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
-            continue;
-        };
-        if (pack.items.len == 0) continue;
 
-        // git sets GIT_DIR for helpers (including during `git clone`,
-        // where the helper's cwd is the caller's, not the destination).
+        // The pack streams straight into the object store's pack file
+        // (stage-2 fetcher: verified pieces land on disk as they
+        // verify; nothing pack-sized lives in helper memory). git sets
+        // GIT_DIR for helpers (including during `git clone`, where the
+        // helper's cwd is the caller's, not the destination).
         const fs = std.Io.Dir.cwd();
         var dir_buf: [256]u8 = undefined;
         const objects_dir = if (git_dir_env.len > 0)
@@ -161,9 +151,33 @@ fn fetchSha(
         try fs.createDirPath(io, objects_dir);
         var path_buf: [256]u8 = undefined;
         const pack_path = std.fmt.bufPrint(&path_buf, "{s}/gt-{s}.pack", .{ objects_dir, sha_hex }) catch return error.Io;
-        const f = try fs.createFile(io, pack_path, .{ .truncate = true });
-        try std.Io.File.writeStreamingAll(f, io, pack.items);
-        f.close(io);
+
+        const FileSink = struct {
+            io: Io,
+            file: std.Io.File,
+            offset: usize = 0,
+
+            fn bytes(ctx: *anyopaque, data: []const u8) error{SinkFailed}!void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                s.file.writePositionalAll(s.io, data, s.offset) catch return error.SinkFailed;
+                s.offset += data.len;
+            }
+        };
+        const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch return error.Io;
+        defer f.close(io);
+        var sink = FileSink{ .io = io, .file = f };
+        _ = wire.requestPackInto(&conn, sha_hex[0..hex_len], .{ .ctx = &sink, .bytes = FileSink.bytes }) catch |e| {
+            // Remote-helper stderr is operator-visible (git passes it
+            // through); a masked failure here cost a debugging session.
+            var eb: [96]u8 = undefined;
+            const line = std.fmt.bufPrint(&eb, "gt-helper: peer {d}.{d}.{d}.{d}:{d} failed: {any}\n", .{
+                peer.addr.ip[0], peer.addr.ip[1], peer.addr.ip[2], peer.addr.ip[3], peer.addr.port, e,
+            }) catch "gt-helper: peer failed\n";
+            Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
+            continue;
+        };
+        if (sink.offset == 0) continue; // unknown sha: seeder gave nothing
+
         try packdriver.indexPack(alloc, io, pack_path);
         return;
     }

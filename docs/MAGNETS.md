@@ -139,8 +139,12 @@ the architecture:
     (PLAN.md M9 stage 1): packs build straight into the `GT_PACK_CACHE`
     disk cache and pieces serve from it by positional read; seeder RSS
     stays ~2 MB at a 256 MiB payload (`tools/rss-probe.sh`),
-  - disk-backed download with a piece bitmap and streaming write
-    (still open: `magnet-clone` assembles whole packs in memory),
+  - disk-backed download with streaming writes — **landed** (M9
+    stage 2): the helper/magnet fetchers stream every verified piece
+    straight into the target pack file (helper peak ~4.3 MB at a
+    268 MiB payload), and `index-pack` closes over the finished file;
+    git's own memory during that integrity gate (~0.8 GB observed at
+    268 MiB) remains the multi-GB bound, not ours,
   - multi-file / opaque-blob metainfo (single-file today, and
     `magnet-clone` assumes git pack semantics on arrival).
 
@@ -155,7 +159,7 @@ transfer already speak about arbitrary content.
   webtorrent), full bitfield, periodic rescan + re-announce thread
   (`GT_REANNOUNCE_MS`, default 15 min) so tags made after startup are
   announced and swarms survive DHT decay, peer-port banner.
-- **Open**: fetcher-side streaming download (PLAN.md M9 stage 2,
-  shared with the AI-weights bill above), multi-file metainfo,
-  magnet announce-side tracker interop if we ever run one,
-  worktree-side publish UX (resolving the local daemon directly).
+- **Open**: multi-file metainfo, `index-pack --stdin` streamed while
+  pieces verify + async pack build (M9 stage 2 remainder), magnet
+  announce-side tracker interop if we ever run one, worktree-side
+  publish UX (resolving the local daemon directly).

@@ -192,15 +192,20 @@ from the run of record lives under
 `~/projects/third-party-tools/bench-scratch/` (not committed; the
 tables above are the record).
 
-## Follow-up: disk-backed serving (M9 storage path, stage 1)
+## Follow-up: disk-backed transfer path (M9 storage path, stages 1+2)
 
-The same week, the seeder's storage path moved to disk (PLAN.md M9):
-`git pack-objects` streams straight into the `GT_PACK_CACHE` file and
-pieces serve out of it by positional read. The seeder-side RSS claim in
-the tables above ("seeder rss grows by the served pack") no longer
-holds — serving a 256 MiB pack peaks the daemon at ~2.3 MB RSS
-(`tools/rss-probe.sh`; cold clone 11.3 s including the pack build, warm
-6.7 s, sha256-verified end to end). Bench-sized packs (<= 64 MiB) are
-unaffected in wall terms (fat clone 1.15 s build-inclusive, single
-run); the fetcher side still holds the whole pack in RAM and streaming
-download remains the stage-2 item.
+The same week, both sides of the storage path moved to disk (PLAN.md
+M9): the seeder streams `git pack-objects` into the `GT_PACK_CACHE`
+file and serves pieces from it by positional read, and the fetcher
+downloads standard <= 16 KiB blocks, streaming every verified piece
+into the target pack file before `index-pack` closes over it. The
+seeder-side RSS claim in the tables above ("seeder rss grows by the
+served pack") no longer holds: a 256 MiB payload peaks the daemon at
+~2.3 MB and the streaming helper at ~4.3 MB (`tools/rss-probe.sh`;
+cold clone 11-13 s including the pack build, warm 6.2-6.7 s,
+sha256-verified). Bench-sized packs (<= 64 MiB) are unaffected in wall
+terms (fat clone 1.15 s build-inclusive, single run). The remaining
+memory ceiling is git's own: `index-pack` peaked ~0.8 GB at that
+payload, and a plain `git clone` of the same repo held ~0.5 GB on the
+receiving side — present in every git-based transport, ours and
+upstream's alike.

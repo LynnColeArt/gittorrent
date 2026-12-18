@@ -376,25 +376,22 @@ pub fn cloneFromMagnet(
         verified = true;
     }
 
-    const pack = try fetchPack(alloc, io, node, arena, params);
-
-    // Git plumbing: fresh repository, index the pack, place the refs.
+    // Git plumbing: fresh repository, then the pack streams into the
+    // object store as pieces verify, index-pack closes over it. The
+    // profile cross-check above runs FIRST, so a publisher mismatch
+    // never downloads anything.
     {
         const fs = Io.Dir.cwd();
         fs.createDirPath(io, target_dir) catch return error.Io;
     }
     try runPlainGit(alloc, io, &.{ "init", "-q", target_dir });
-    const pack_rel = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack", .{target_dir});
+    const pack_path = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack/gt-magnet.pack", .{target_dir});
     {
+        const pack_rel = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack", .{target_dir});
         const fs = Io.Dir.cwd();
         fs.createDirPath(io, pack_rel) catch return error.Io;
-        const pack_path = try std.fmt.allocPrint(arena, "{s}/gt-magnet.pack", .{pack_rel});
-        const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch return error.Io;
-        defer f.close(io);
-        std.Io.File.writeStreamingAll(f, io, pack) catch return error.Io;
     }
-    alloc.free(pack);
-    const pack_path = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack/gt-magnet.pack", .{target_dir});
+    try fetchPackInto(alloc, io, node, arena, params, pack_path);
     try runGit(alloc, io, target_dir, &.{ "index-pack", pack_path });
 
     var head_out: ?[hex_len]u8 = null;
@@ -430,14 +427,17 @@ pub fn cloneFromMagnet(
 }
 
 /// DHT discovery first (the seeder announces its pack torrents),
-/// `x.pe` hints as fallback. Transfer via the standard piece engine.
-fn fetchPack(
+/// `x.pe` hints as fallback. The pack streams into `pack_path` as
+/// pieces verify (stage-2 fetcher: nothing pack-sized in memory).
+/// On any failure the partial file is removed.
+fn fetchPackInto(
     alloc: std.mem.Allocator,
     io: Io,
     node: *dht_mod.Dht,
     arena: std.mem.Allocator,
     params: Params,
-) MagnetError![]u8 {
+    pack_path: []const u8,
+) MagnetError!void {
     var ih20: [id_len]u8 = undefined;
     hex.decodeBytes20(&ih20, &params.infohash_hex) catch return error.BadMagnet;
 
@@ -455,14 +455,21 @@ fn fetchPack(
             const colon = std.mem.lastIndexOfScalar(u8, hint, ':') orelse continue;
             const port = std.fmt.parseInt(u16, hint[colon + 1 ..], 10) catch continue;
             const ip4 = net.Ip4Address.parse(hint[0..colon], port) catch continue;
-            try addrs.append(arena, .{ .ip = ip4.bytes, .port = ip4.port });
+            try addrs.append(arena, .{ .ip = ip4.bytes, .port = port });
         }
     }
     if (addrs.items.len == 0) return error.NoPeers;
 
+    const fs = Io.Dir.cwd();
+    const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch return error.Io;
+    defer f.close(io);
+    // The next peer attempt truncates and starts over, so a failed
+    // download never leaves a half-verified pack looking complete;
+    // on a last-peer failure the file goes away entirely.
+    errdefer fs.deleteFile(io, pack_path) catch {};
     for (addrs.items) |addr| {
-        const pack = wire.torrentDownload(alloc, io, addr, &ih20, 5_000) catch continue;
-        return pack;
+        wire.torrentDownloadInto(alloc, io, addr, &ih20, 5_000, f) catch continue;
+        return;
     }
     return error.NoPeers;
 }

@@ -94,28 +94,31 @@ mapped to a disposition. Items land in the milestone that fits them.
     for fetch walks, and answering nodes sweep their tables). Still
     open: WAN-shaping benchmark showing the fat-clone wall dominated
     by bandwidth, not RTT count.
-  - *Large transfers* — storage path **stage 1 (seeder) landed
-    2026-12-18**: packs build straight from `git pack-objects` into a
-    regenerable disk cache (`GT_PACK_CACHE`, default `.gt-packs`) and
-    every piece serves through a positional read from that file, so no
-    pack byte ever sits in daemon memory; piece length follows
+  - *Large transfers* — storage path stages 1+2 **landed 2026-12-18**:
+    the seeder builds packs straight into a regenerable disk cache
+    (`GT_PACK_CACHE`, default `.gt-packs`) and serves pieces from it by
+    positional read; the fetcher downloads with standard <= 16 KiB
+    block requests and streams every verified piece to disk via a
+    sink (requestPackInto / torrentDownloadInto), so no pack byte
+    occupies either side's memory. Piece length follows
     `metainfo.pieceLenFor` (16 KiB base, doubling per 4x of pack size,
-    capped at 16 MiB) to keep metainfo/bitfield overhead bounded, and
-    the fetcher requests standard <= 16 KiB blocks (whole-piece
-    requests would exceed the 64 KiB frame cap at larger piece sizes).
-    First-`ask` replies carry a long deadline (`first_reply_timeout_ms`)
-    because a cold seeder builds the pack before answering. Probe
-    (`tools/rss-probe.sh`, 256 MiB blob): seeder peak RSS ~2.3 MB while
-    holding a 257 MiB pack on disk (cold clone 11.3 s incl. build,
-    warm 6.7 s, content sha256-verified; bench packs <= 64 MiB keep 16 KiB
-    pieces). A previous latent bug fell out of the same refactor: the
-    serve path used to alias cache-owned pack bytes/metainfo, so a
-    re-announce thread eviction could free state mid-serve; serves now
-    own an open descriptor and a private metainfo copy. *Still open:*
-    the fetcher holds the whole pack in RAM (streaming download +
-    bitmap + `index-pack --stdin`), build-to-cache blocks the accept
-    loop for the first ask (async build), and the 1 GB / multi-GB
-    measured acceptance sizes beyond the probe.
+    capped at 16 MiB — ceil-exact, <= ~4096 pieces at any size), and
+    the first `ask` carries a long deadline (`first_reply_timeout_ms`)
+    because a cold seeder builds the pack before answering. Measured
+    (`tools/rss-probe.sh`, 256 MiB blob, sha256-verified): daemon peak
+    RSS ~2.3 MB holding a 257 MiB pack; streaming helper peak ~4.3 MB
+    fetching it; cold clone 11-13 s (build included), warm 6.2-6.7 s.
+    The port also fixed two latent bugs on the way: serves used to
+    alias cache-owned state that re-announce-thread eviction could
+    free mid-serve (serves now own fd + metainfo copy), and whole-piece
+    fetch requests exceeded the 64 KiB frame cap once pieces grew.
+    *Still open:* git's own memory during the integrity gate —
+    `index-pack` peaked ~0.8 GB (and a plain `git clone` of the same
+    repo ~0.5 GB on the receiving side), which bounds multi-GB repos
+    by git, not by us; `index-pack --stdin` consumption while pieces
+    verify, async pack build (a cold first ask blocks the accept
+    loop), 1 GB / multi-GB measured acceptance sizes, WAN-shaping,
+    multi-peer retrieval + seeder-loss recovery.
   - *Real network conditions* — open: latency, packet loss, bandwidth
     caps, peers across machines; clone degrades gracefully instead of
     wedging.
@@ -143,10 +146,10 @@ mapped to a disposition. Items land in the milestone that fits them.
   id conventions fixed, tolerant extended handshake, `metadata_size`
   advertised, BEP 9 ut_metadata server with bare-info payloads, full
   bitfield). Periodic rescan + re-announce thread keeps swarms alive
-  and announces post-startup tags. *Open:* fetcher-side streaming
-  download (stage 2 of the storage path, shared with M9) for large
-  payloads such as AI weights; worktree-side publish UX; tracker-side
-  announce interop.
+  and announces post-startup tags. *Open:* `index-pack --stdin` streamed
+  while pieces verify + async pack build (stage 2 remainder, shared
+  with M9) for large payloads such as AI weights; worktree-side publish
+  UX; tracker-side announce interop.
 
 - **M11 — project identity** (v1 landed 2026-12-18, docs/PROJECT-IDENTITY.md,
   from Mini's design): signed project descriptors as purpose-keyed
