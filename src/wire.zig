@@ -3134,6 +3134,8 @@ const PrivTestSrc = struct {
     wire_total: usize,
     /// Connections that failed the R4 gate (negative tests count them).
     r4_refused: usize = 0,
+    /// Connections whose extension handshake carried an `mp` proof.
+    saw_mp: usize = 0,
 
     fn readAt(src: *anyopaque, buf: []u8, offset: usize) ReadAtError!void {
         const self: *PrivTestSrc = @ptrCast(@alignCast(src));
@@ -3210,6 +3212,7 @@ fn acceptServePrivateOnce(
         result.* = e;
         return;
     };
+    if (conn.their_mp != null) src.saw_mp += 1;
     if (!privacyProofOk(&conn, wire_mac)) {
         src.r4_refused += 1;
         io.sleep(.{ .nanoseconds = drop_delay_ms * std.time.ns_per_ms }, .awake) catch {};
@@ -3349,4 +3352,9 @@ test "private swarm: no mp or wrong capability serves nothing" {
     // Both probes were drip-fed drops: served nothing, delayed, closed.
     try testing.expectEqual(@as(usize, 1), src_no_mp.r4_refused);
     try testing.expectEqual(@as(usize, 1), src_wrong.r4_refused);
+    // R4 discipline: the public-style probe carried NO `mp` at all
+    // (a public swarm must never send it), while the wrong-capability
+    // probe DID carry one — refused for its bytes, not for its shape.
+    try testing.expectEqual(@as(usize, 0), src_no_mp.saw_mp);
+    try testing.expectEqual(@as(usize, 1), src_wrong.saw_mp);
 }

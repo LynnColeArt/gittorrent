@@ -99,6 +99,9 @@ pub fn parseUrl(rest: []const u8) HelperError!UrlKind {
     // SWARMS.md: bad URL shapes are refused before any network or file
     // access).
     if (std.mem.startsWith(u8, rest, "gittorrents://")) {
+        // The boundary is unambiguous for git: any bad gittorrents://
+        // shape is error.BadUrl. The granular refusals live in
+        // privacy.parseCapabilityUrl (and its tests).
         const parsed = privacy.parseCapabilityUrl(rest) catch return error.BadUrl;
         return .{ .private = parsed };
     }
@@ -949,3 +952,41 @@ fn runPushBatch(
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+// The capability boundary in this file: a malformed gittorrents:// URL
+// is refused whole (never smuggled into the git:// passthrough), and
+// before any network, DHT, or file access happens.
+test "gittorrents URL: bad shapes refused at the helper boundary" {
+    // Wrong shapes.
+    try testing.expectError(error.BadUrl, parseUrl("gittorrents://"));
+    try testing.expectError(error.BadUrl, parseUrl("gittorrents://51"));
+    try testing.expectError(
+        error.BadUrl,
+        parseUrl("gittorrents://" ++ "51" ** 32 ++ "/repo?q=1"),
+    );
+    try testing.expectError(
+        error.BadUrl,
+        parseUrl("gittorrents://" ++ "51" ** 32 ++ "/repo#f"),
+    );
+    try testing.expectError(
+        error.BadUrl,
+        parseUrl("gittorrents://" ++ "AZ" ** 32 ++ "/repo"),
+    );
+    try testing.expectError(
+        error.BadUrl,
+        parseUrl("gittorrents://" ++ "51" ** 32 ++ "/.hidden"),
+    );
+    // The public scheme is untouched (profile form).
+    const pub_url = try parseUrl("gittorrent://" ++ "ab" ** 20 ++ "/repo");
+    try testing.expect(pub_url == .profile);
+    // A well-formed capability URL parses private.
+    const ok = try parseUrl("gittorrents://" ++ "51" ** 32 ++ "/repo");
+    try testing.expect(ok == .private);
+    try testing.expectEqualStrings("repo", ok.private.repo);
+}
