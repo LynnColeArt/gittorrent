@@ -63,11 +63,20 @@ pub const Daemon = struct {
     /// (not FIFO-evicted) so release magnets keep finding a seeder.
     tag_shas: std.AutoHashMapUnmanaged([40]u8, void) = .empty,
     /// Guards the shared maps (announced, tag_shas, cache) between the
-    /// accept loop and the periodic re-announce/rescan thread.
+    /// serve threads and the periodic re-announce/rescan thread.
     mu: Io.Mutex = .init,
+    /// Serializes pack BUILDS only (cold-cache `git pack-objects` runs
+    /// off `mu`, so serving and announcing never stall behind a multi-GB
+    /// build); lock order is build_mu -> mu.
+    build_mu: Io.Mutex = .init,
     /// Periodic re-announce + rescan cadence (0 disables the thread).
     reannounce_ms: u64 = 900_000,
     reannounce_thread: ?std.Thread = null,
+    /// Per-connection serve threads (each connection is served
+    /// concurrently; `max_serve_threads` bounds the set). Spawned only
+    /// by the accept loop, joined by stopAndJoin.
+    serve_threads: std.ArrayList(std.Thread) = .empty,
+    active_serves: std.atomic.Value(u32) = .init(0),
     root_key_hex: [40]u8 = undefined,
     running: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
@@ -107,6 +116,7 @@ pub const Daemon = struct {
         }
         self.cache.deinit(self.alloc);
         self.tag_shas.deinit(self.alloc);
+        self.serve_threads.deinit(self.alloc);
         self.dht.deinit();
     }
 };
@@ -114,6 +124,8 @@ pub const Daemon = struct {
 /// Disk pack-cache entry: the packfile lives in `path`, `total_len`
 /// bytes of it; the metainfo (piece hashes etc.) is the only sizable
 /// RAM cost and is bounded by pieceLenFor (~81 KiB worst case).
+/// Mutations happen exclusively under d.mu; readers (serve threads)
+/// copy what they need while holding it.
 const CacheEntry = struct {
     sha_hex: [40]u8,
     path: []u8,
@@ -329,14 +341,34 @@ pub fn run(d: *Daemon, bootstraps: []const dht_mod.Addr) !void {
     serveLoop(d);
 }
 
-/// LRU-ish: returns the disk-cache entry for `sha_hex`, building the
-/// pack into the cache and its metainfo when absent. Callers hold d.mu.
-fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
-    for (d.cache.items) |*entry| {
-        if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) return entry;
-    }
-    const dir = d.announced.get(sha_hex.*) orelse return null;
-    return buildPackEntry(d, dir, sha_hex) catch null;
+/// Ensures the disk-cache entry for `sha_hex` exists, building the
+/// pack into the cache when absent. Builds run OFF `mu` (a cold
+/// multi-GB `git pack-objects` must not stall serving or announcing);
+/// `build_mu` only serializes them, lock order build_mu -> mu. Returns
+/// whether an entry is cached afterwards.
+fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) bool {
+    const cached = struct {
+        fn check(dd: *Daemon, sha: *const [40]u8) bool {
+            dd.mu.lockUncancelable(dd.io);
+            defer dd.mu.unlock(dd.io);
+            for (dd.cache.items) |*entry| {
+                if (std.mem.eql(u8, &entry.sha_hex, sha)) return true;
+            }
+            return false;
+        }
+    }.check;
+    if (cached(d, sha_hex)) return true;
+    const repo_dir = blk: {
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
+        break :blk d.announced.get(sha_hex.*) orelse return false;
+    };
+    d.build_mu.lockUncancelable(d.io);
+    defer d.build_mu.unlock(d.io);
+    // Re-check: another cold ask built it while we queued.
+    if (cached(d, sha_hex)) return true;
+    buildPackEntry(d, repo_dir, sha_hex) catch return false;
+    return cached(d, sha_hex);
 }
 
 const BuildError = error{
@@ -351,7 +383,7 @@ const BuildError = error{
 /// time. Any failure removes the partial file (a rebuilt pack is
 /// always generated fresh; a cache file is never trusted from an
 /// earlier attempt).
-fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) BuildError!*CacheEntry {
+fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) BuildError!void {
     const fs = Dir.cwd();
     const path = std.fmt.allocPrint(d.alloc, "{s}/gt-{s}.pack", .{ d.opts.pack_cache_dir, sha_hex }) catch return error.OutOfMemory;
     errdefer {
@@ -376,42 +408,47 @@ fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) Buil
         break :blk metainfo_mod.buildFromFile(d.alloc, d.io, name, f, total_len, metainfo_mod.pieceLenFor(total_len)) catch return error.MetaUnavailable;
     };
 
-    if (d.cache.items.len >= 8) {
-        // Evict the oldest unpinned entry. Pinned (tag-seeded) packs
-        // stay; the pinned set is bounded by the repo's tag count.
-        var victim: ?usize = null;
-        for (d.cache.items, 0..) |*entry, i| {
-            if (!d.tag_shas.contains(entry.sha_hex)) {
-                victim = i;
-                break;
-            }
-        }
-        if (victim) |vi| {
-            var oldest = d.cache.orderedRemove(vi);
-            // Unlink, not just free: the disk file is the storage.
-            // An active serve keeps its open descriptor readable.
-            fs.deleteFile(d.io, oldest.path) catch {};
-            d.alloc.free(oldest.path);
-            if (oldest.meta) |*m| m.free(d.alloc);
-        }
-        // All slots pinned: keep appending anyway. The cache then
-        // holds every tag pack plus the FIFO tail; documented.
-    }
+    {
+        // Final eviction + insert under mu; the build itself ran free.
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
 
-    d.cache.append(d.alloc, .{
-        .sha_hex = sha_hex.*,
-        .path = path,
-        .total_len = total_len,
-        .meta = meta,
-    }) catch return error.OutOfMemory;
-    const new_entry = &d.cache.items[d.cache.items.len - 1];
+        if (d.cache.items.len >= 8) {
+            // Evict the oldest unpinned entry. Pinned (tag-seeded) packs
+            // stay; the pinned set is bounded by the repo's tag count.
+            var victim: ?usize = null;
+            for (d.cache.items, 0..) |*entry, i| {
+                if (!d.tag_shas.contains(entry.sha_hex)) {
+                    victim = i;
+                    break;
+                }
+            }
+            if (victim) |vi| {
+                var oldest = d.cache.orderedRemove(vi);
+                // Unlink, not just free: the disk file is the storage.
+                // An active serve keeps its open descriptor readable.
+                fs.deleteFile(d.io, oldest.path) catch {};
+                d.alloc.free(oldest.path);
+                if (oldest.meta) |*m| m.free(d.alloc);
+            }
+            // All slots pinned: keep appending anyway. The cache then
+            // holds every tag pack plus the FIFO tail; documented.
+        }
+
+        d.cache.append(d.alloc, .{
+            .sha_hex = sha_hex.*,
+            .path = path,
+            .total_len = total_len,
+            .meta = meta,
+        }) catch return error.OutOfMemory;
+    }
 
     // The pack torrent is a real torrent: announce it so plain DHT
     // consumers (magnet clones, eventually third-party clients) can
-    // find the seeder by its infohash.
+    // find the seeder by its infohash. Unlocked: a slow announce must
+    // not hold the cache.
     const own_peer = ownPeerPortOf(d);
     _ = d.dht.announcePeer(meta.infohash, own_peer) catch 0;
-    return new_entry;
 }
 
 fn totalLenOf(d: *Daemon, path: []const u8) usize {
@@ -480,16 +517,23 @@ fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.Torr
 }
 
 /// sendTorrent for `sha_hex`: builds/caches the pack + metainfo
-/// (disk-backed), answers with the pack torrent's infohash.
+/// (disk-backed), answers with the pack torrent's infohash. The build
+/// runs off mu (this thread may block for minutes on a cold big-pack
+/// build); the meta read after it is a locked, by-value lookup.
 fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
+    if (!ensureCachedPack(d, sha_hex)) return null;
     d.mu.lockUncancelable(d.io);
     defer d.mu.unlock(d.io);
-    const entry_ptr = ensureCachedPack(d, sha_hex) orelse return null;
-    const m = entry_ptr.meta orelse return null;
-    var ih_hex: [40]u8 = undefined;
-    hex.encodeBytes20(&ih_hex, &m.infohash);
-    return .{ .infohash_hex = ih_hex };
+    for (d.cache.items) |*entry| {
+        if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) {
+            const m = entry.meta orelse return null;
+            var ih_hex: [40]u8 = undefined;
+            hex.encodeBytes20(&ih_hex, &m.infohash);
+            return .{ .infohash_hex = ih_hex };
+        }
+    }
+    return null;
 }
 
 /// Periodic maintenance: rescan (so tags/branches created after
@@ -537,7 +581,45 @@ pub fn startReannounce(d: *Daemon) void {
     d.reannounce_thread = std.Thread.spawn(.{}, reannounceLoop, .{d}) catch null;
 }
 
-/// Accept loop; call on a dedicated thread (or inline for tests).
+/// Bound on concurrently served connections. A hostile swarm cannot
+/// farm threads past this; beyond it, incoming connections are closed
+/// (peers retry, exactly as with a busy seeder).
+pub const max_serve_threads: usize = 64;
+
+/// Per-connection body; runs on its own thread so a slow client — or a
+/// cold multi-GB pack build triggered by its ask — cannot wedge the
+/// accept loop or the other serve threads.
+fn serveOne(d: *Daemon, stream: net.Stream) void {
+    defer _ = d.active_serves.fetchSub(1, .release);
+    // Handshake first: the rendezvous infohash tells us which pack is
+    // requested, and its metadata size must already be in the BEP 10
+    // handshake for magnet-only clients (BEP 9).
+    var conn = wire.Conn.acceptBeginInto(d.alloc, d.io, .{}, stream) catch {
+        stream.close(d.io);
+        return;
+    };
+    const served = torrentMetaFor(d, &conn.rendezvous_infohash);
+    if (served) |ti| {
+        conn.metadata_size = ti.info_len;
+        conn.publisher_hex = ti.publisher_hex;
+    }
+    conn.exchangeExtensions() catch {
+        conn.close();
+        return;
+    };
+    if (served != null) {
+        wire.serveTorrentConn(&conn, .{ .ctx = d, .packForInfohash = torrentSourceForInfohash }) catch {};
+    } else {
+        serveConnIgnoring(&conn, d);
+    }
+    conn.close();
+}
+
+/// Accept loop; call on a dedicated thread (or inline for tests). Each
+/// accepted connection gets a serve thread (capped at
+/// max_serve_threads) — a download or build on one connection never
+/// delays another's handshake, which upstream's serialized loop could
+/// not promise.
 pub fn serveLoop(d: *Daemon) void {
     d.running.store(true, .release);
     while (d.running.load(.acquire)) {
@@ -549,31 +631,23 @@ pub fn serveLoop(d: *Daemon) void {
             stream.close(d.io);
             return;
         }
-        // Handshake first: the rendezvous infohash tells us which
-        // pack is requested, and its metadata size must already be in
-        // the BEP 10 handshake for magnet-only clients (BEP 9).
-        var conn = wire.Conn.acceptBeginInto(d.alloc, d.io, .{}, stream) catch {
+        if (d.active_serves.load(.acquire) >= max_serve_threads) {
+            // Serve set full: refuse rather than farm threads.
+            stream.close(d.io);
+            continue;
+        }
+        _ = d.active_serves.fetchAdd(1, .acq_rel);
+        const t = std.Thread.spawn(.{}, serveOne, .{ d, stream }) catch {
+            _ = d.active_serves.fetchSub(1, .release);
             stream.close(d.io);
             continue;
         };
-        // Cache membership is stable for this iteration (both cache
-        // reads and writes happen on this thread; the re-announce
-        // thread only walks under the mutex).
-        const served = torrentMetaFor(d, &conn.rendezvous_infohash);
-        if (served) |ti| {
-            conn.metadata_size = ti.info_len;
-            conn.publisher_hex = ti.publisher_hex;
-        }
-        conn.exchangeExtensions() catch {
-            conn.close();
-            continue;
+        d.serve_threads.append(d.alloc, t) catch {
+            // No slot to remember the handle for joining: detach this
+            // one (its own deadlines still bound it) and let serveOne
+            // own the active counter.
+            t.detach();
         };
-        if (served != null) {
-            wire.serveTorrentConn(&conn, .{ .ctx = d, .packForInfohash = torrentSourceForInfohash }) catch {};
-        } else {
-            serveConnIgnoring(&conn, d);
-        }
-        conn.close();
     }
 }
 
@@ -599,6 +673,12 @@ pub fn stopAndJoin(d: *Daemon) void {
         } else |_| {}
     }
     d.thread.join();
+    // Serve threads wind down on peer disconnect or their own read
+    // deadlines (every read carries one; a served download ends when
+    // the client hangs up). No cache mutation happens here: the joins
+    // precede deinit, which frees paths and unlinks cache files.
+    for (d.serve_threads.items) |t| t.join();
+    d.serve_threads.clearRetainingCapacity();
 }
 
 fn selfIp(d: *Daemon) dht_mod.Addr {
