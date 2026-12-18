@@ -15,7 +15,6 @@ pub fn main(init: std.process.Init) !void {
         break :blk args.next() orelse return error.BadHelperArgs;
     };
     const raw_bootstrap: []const u8 = if (init.environ_map.get("GT_BOOTSTRAP")) |v| v else "";
-    // The spawned `git index-pack --stdin` inherits GIT_DIR straight
-    // from git; no path handling of our own.
-    try helper.runHelperMain(init.gpa, io, url, raw_bootstrap);
+    const git_dir_env: []const u8 = if (init.environ_map.get("GIT_DIR")) |v| v else "";
+    try helper.runHelperMain(init.gpa, io, url, raw_bootstrap, git_dir_env);
 }

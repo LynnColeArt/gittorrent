@@ -116,14 +116,18 @@ pub fn resolveProfileRepo(
 /// repo's object store. cwd must be the repository (git guarantees
 /// that for remote helpers).
 /// Fetches one commit's pack over the peer wire and lands it in the
-/// repo's object store. The pack streams into `git index-pack --stdin`,
-/// which inherits GIT_DIR from git (helpers run with it set; during
-/// `git clone` the helper's cwd is the caller's — irrelevant here).
+/// repo's object store. Flow: candidate seeders -> `ask`/`sendTorrent`
+/// (a cold seeder may build the pack first; the first reply carries a
+/// long deadline) -> concurrent multi-peer piece retrieval into a
+/// persistent spool -> `git index-pack --stdin`. GIT_DIR must be set
+/// (git does this for helpers; during `git clone` the helper's cwd is
+/// the caller's, which is irrelevant).
 fn fetchSha(
     alloc: std.mem.Allocator,
     io: Io,
     node: *dht_mod.Dht,
     sha_hex: []const u8,
+    git_dir_env: []const u8,
 ) (HelperError || FsError)!void {
     if (sha_hex.len != hex_len) return error.BadUrl;
     var sha20: [20]u8 = undefined;
@@ -133,55 +137,67 @@ fn fetchSha(
     // needs a peer, not full iterative convergence: stop on values.
     const res = try node.getPeers(sha20, true);
     defer node.freeResult(res);
-    if (res.peers.len == 0) return error.NoPeers;
 
+    // Deduplicated candidate seeders; every failure moves to the next.
+    var addrs: [8]dht_mod.Addr = undefined;
+    var n_addrs: usize = 0;
     for (res.peers) |peer| {
-        const dest_addr = dht_mod.Addr{ .ip = peer.addr.ip, .port = peer.addr.port };
-        var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, dest_addr, sha20) catch continue;
+        var dup = false;
+        for (addrs[0..n_addrs]) |a| {
+            dup = std.mem.eql(u8, &a.ip, &peer.addr.ip) and a.port == peer.addr.port;
+            if (dup) break;
+        }
+        if (dup) continue;
+        addrs[n_addrs] = .{ .ip = peer.addr.ip, .port = peer.addr.port };
+        n_addrs += 1;
+        if (n_addrs == addrs.len) break;
+    }
+    if (n_addrs == 0) return error.NoPeers;
+
+    // The rendezvous `ask`: a seeder that must build the pack first
+    // (disk-backed, possibly minutes) answers sendTorrent within the
+    // first-reply window; failures move to the next seeder.
+    var pack_ih: ?[wire.id_len]u8 = null;
+    for (addrs[0..n_addrs]) |addr| {
+        var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, addr, sha20) catch continue;
         defer conn.close();
-
-        // The pack streams into `git index-pack --stdin` while pieces
-        // verify (stage-2 fetcher: nothing pack-sized in helper memory,
-        // and git starts indexing as bytes arrive). git sets GIT_DIR
-        // for helpers (including during `git clone`, where the helper's
-        // cwd is the caller's, not the destination), so the plain argv
-        // form lands the pack in the right object store. git commits
-        // the pack + .idx only on a clean stream end — a broken or
-        // mismatched transfer leaves the repo untouched.
-        var wbuf: [8192]u8 = undefined;
-        const argv = [_][]const u8{ "git", "index-pack", "--stdin" };
-        var ip = packdriver.indexPackStdinStart(io, &argv) catch {
-            Io.File.writeStreamingAll(Io.File.stderr(), io, "gt-helper: index-pack failed to start\n") catch {};
-            continue;
-        };
-        var w = ip.child.stdin.?.writer(io, &wbuf);
-        const StdinSink = struct {
-            w: *std.Io.Writer,
-
-            fn bytes(ctx: *anyopaque, data: []const u8) error{SinkFailed}!void {
-                const s: *@This() = @ptrCast(@alignCast(ctx));
-                s.w.writeAll(data) catch return error.SinkFailed;
-            }
-        };
-        var sink = StdinSink{ .w = &w.interface };
-        _ = wire.requestPackInto(&conn, sha_hex[0..hex_len], .{ .ctx = &sink, .bytes = StdinSink.bytes }) catch |e| {
-            // Remote-helper stderr is operator-visible (git passes it
-            // through); a masked failure here cost a debugging session.
+        pack_ih = wire.requestPackTorrent(&conn, sha_hex[0..hex_len]) catch |e| {
             var eb: [96]u8 = undefined;
             const line = std.fmt.bufPrint(&eb, "gt-helper: peer {d}.{d}.{d}.{d}:{d} failed: {any}\n", .{
-                peer.addr.ip[0], peer.addr.ip[1], peer.addr.ip[2], peer.addr.ip[3], peer.addr.port, e,
+                addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3], addr.port, e,
             }) catch "gt-helper: peer failed\n";
             Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
-            ip.abandon(io);
             continue;
         };
-        ip.finish(io, &w.interface) catch {
-            Io.File.writeStreamingAll(Io.File.stderr(), io, "gt-helper: index-pack rejected the transferred pack\n") catch {};
-            continue;
-        };
-        return;
+        break;
     }
-    return error.NoPeers;
+    const ih = pack_ih orelse return error.NoPeers;
+
+    // Fetch + land: multi-seeder piece retrieval into the spool, fed
+    // into git's indexer as it completes.
+    var path_buf: [512]u8 = undefined;
+    const pack_dir = if (git_dir_env.len > 0)
+        std.fmt.bufPrint(&path_buf, "{s}/objects/pack", .{git_dir_env}) catch return error.Io
+    else
+        ".git/objects/pack";
+    var part_buf: [570]u8 = undefined;
+    const part_path = std.fmt.bufPrint(&part_buf, "{s}/gt-{s}.pack.part", .{ pack_dir, sha_hex }) catch return error.Io;
+    const index_argv = [_][]const u8{ "git", "index-pack", "--stdin" };
+    const fetch_mod = @import("fetch.zig");
+    fetch_mod.fetchPackToGit(
+        alloc,
+        io,
+        addrs[0..n_addrs],
+        &ih,
+        &index_argv,
+        part_path,
+        fetch_mod.default_state_suffix,
+        3000,
+    ) catch |e| return switch (e) {
+        error.NoPeers => error.NoPeers,
+        error.GitFailed, error.Io, error.OutOfMemory => error.Io,
+        else => error.Io,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +208,7 @@ fn fetchSha(
 /// user cloned (the remote name is irrelevant here).
 /// Runs the helper protocol over our own stdio. `argv` is the url the
 /// user cloned (the remote name is irrelevant here).
-pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstrap_raw: []const u8) anyerror!void {
+pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstrap_raw: []const u8, git_dir_env: []const u8) anyerror!void {
     const stdout = Io.File.stdout();
     const stdin = Io.File.stdin();
 
@@ -241,7 +257,7 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
             const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
             const sha = rest[0..space];
             try ensureNode(alloc, io, &node, bootstrap_raw);
-            try fetchSha(alloc, io, node.?, sha);
+            try fetchSha(alloc, io, node.?, sha, git_dir_env);
             try writeOut(stdout, io, "\n");
             continue;
         }

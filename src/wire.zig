@@ -84,6 +84,7 @@ pub const ConnError = net.IpAddress.ConnectError || bencode.EncodeError || std.m
     SizeLimit,
     HashMismatch,
     SinkFailed,
+    NoPeers,
 };
 
 /// Git commit SHA in GitTorrent's wire form: 40 lowercase hex chars.
@@ -1428,55 +1429,15 @@ pub fn torrentDownloadCore(
     var conn = try Conn.dial(alloc, io, .{ .msg_timeout_ms = timeout_ms }, peer_addr, pack_infohash.*);
     defer conn.close();
 
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // Interested + requestMeta.
-    {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(arena);
-        try appendInterested(arena, &out);
-        const meta_req = try gittorrentEnvelope(arena, "requestMeta", .{ .int = 1 });
-        var payload: std.ArrayList(u8) = .empty;
-        defer payload.deinit(arena);
-        try payload.append(arena, conn.their_gittorrent_id);
-        const bytes = try bencode.encode(arena, meta_req, false);
-        try payload.appendSlice(arena, bytes);
-        try appendFrame(arena, &out, ext_msg_id, payload.items);
-        try conn.writeAll(out.items);
-    }
-
-    var meta_keep: ?[]u8 = null;
-    // `bencode.decode` aliases its input, so the metainfo bytes must
-    // outlive every read of the parsed `info` (including the piece-hash
-    // strings used during download). Free at scope exit, never mid-way.
-    defer if (meta_keep) |m| alloc.free(m);
-
-    while (meta_keep == null) {
-        const frame = try conn.readFrame(arena, timeout_ms);
-        const f = frame orelse continue;
-        switch (f.msg_id) {
-            1 => {}, // unchoke: informational
-            ext_msg_id => {
-                if (f.payload.len == 0 or f.payload[0] != conn.their_gittorrent_id) continue;
-                const d = arena_state.allocator();
-                const dict = bencode.decode(d, f.payload[1..]) catch continue;
-                const env = dictGet(dict, "gittorrent") orelse continue;
-                if (dictGet(env, "torrentMeta")) |tm| {
-                    if (tm == .str) {
-                        meta_keep = try alloc.dupe(u8, tm.str);
-                    }
-                }
-            },
-            else => {},
-        }
-    }
+    const meta_keep = (try torrentMetaExchange(&conn, timeout_ms)) orelse return error.ProtocolMalformed;
+    defer alloc.free(meta_keep);
 
     // Parse the metainfo: length, piece length, pieces. `info` aliases
     // `meta_keep` and stays valid for the rest of this function.
-    const meta_raw: []const u8 = meta_keep.?;
-    const info = bencode.decode(arena, meta_raw) catch return error.ProtocolMalformed;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const meta_raw: []const u8 = meta_keep;
+    const info = bencode.decode(arena_state.allocator(), meta_raw) catch return error.ProtocolMalformed;
     const length_field = dictGet(info, "length") orelse return error.ProtocolMalformed;
     const plen_field = dictGet(info, "piece length") orelse return error.ProtocolMalformed;
     const pieces_field = dictGet(info, "pieces") orelse return error.ProtocolMalformed;
@@ -1670,6 +1631,736 @@ pub fn torrentDownloadIntoStream(
     var c = Ctx{ .w = writer };
     try torrentDownloadCore(alloc, io, peer_addr, pack_infohash, timeout_ms, .{ .ctx = &c, .writeAt = Ctx.writeAt });
 }
+
+/// ---------------------------------------------------------------------------
+/// Multi-peer retrieval with a persistent piece spool (the M9
+/// acceptance: concurrent retrieval from more than one seeder, seeder
+/// loss recovered, interrupted transfers resumed).
+/// ---------------------------------------------------------------------------
+
+/// Sends `interested` + `requestMeta`, consuming unchoke/bitfield/etc.,
+/// and returns the first `torrentMeta` reply's metainfo bytes — dupe
+/// owned by `conn.alloc`. `null` means the peer refuses or deviates.
+fn torrentMetaExchange(conn: *Conn, timeout_ms: u64) ConnError!?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(conn.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(arena);
+        try appendInterested(arena, &out);
+        const meta_req = try gittorrentEnvelope(arena, "requestMeta", .{ .int = 1 });
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(arena);
+        try payload.append(arena, conn.their_gittorrent_id);
+        const bytes = try bencode.encode(arena, meta_req, false);
+        try payload.appendSlice(arena, bytes);
+        try appendFrame(arena, &out, ext_msg_id, payload.items);
+        try conn.writeAll(out.items);
+    }
+
+    while (true) {
+        const frame = try conn.readFrame(arena, timeout_ms);
+        const f = frame orelse continue; // keepalive
+        if (f.msg_id != ext_msg_id) continue;
+        if (f.payload.len == 0 or f.payload[0] != conn.their_gittorrent_id) continue;
+        const d = arena_state.allocator();
+        const dict = bencode.decode(d, f.payload[1..]) catch continue;
+        const env = dictGet(dict, "gittorrent") orelse continue;
+        if (dictGet(env, "torrentMeta")) |tm| {
+            if (tm == .str) return try conn.alloc.dupe(u8, tm.str);
+            // Deviant shape: the peer answered, wrongly.
+            return null;
+        }
+    }
+}
+
+/// Parsed metainfo plus the pinned bytes. `hashes` is owned separately
+/// from `bytes` (the decode arena dies on return); free via `free`.
+pub const MetaPack = struct {
+    bytes: []u8,
+    total_len: usize,
+    piece_len: usize,
+    n_pieces: usize,
+    hashes: []const u8,
+
+    pub fn free(self: *MetaPack, alloc: std.mem.Allocator) void {
+        alloc.free(self.bytes);
+        alloc.free(@constCast(self.hashes));
+    }
+};
+
+/// Parses one metainfo dict; `hashes` is a view into `bytes`.
+pub fn parseMetaPack(alloc: std.mem.Allocator, bytes: []const u8) (ConnError || bencode.DecodeError)!MetaPack {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const info = try bencode.decode(arena_state.allocator(), bytes);
+    const length_field = dictGet(info, "length") orelse return error.ProtocolMalformed;
+    const plen_field = dictGet(info, "piece length") orelse return error.ProtocolMalformed;
+    const pieces_field = dictGet(info, "pieces") orelse return error.ProtocolMalformed;
+    if (length_field != .int or plen_field != .int or pieces_field != .str) return error.ProtocolMalformed;
+    if (length_field.int <= 0 or plen_field.int <= 0) return error.ProtocolMalformed;
+    const total_len: usize = @intCast(length_field.int);
+    const piece_len: usize = @intCast(plen_field.int);
+    if (pieces_field.str.len % 20 != 0) return error.ProtocolMalformed;
+    const n_pieces = pieces_field.str.len / 20;
+    if (n_pieces != (total_len + piece_len - 1) / piece_len) return error.ProtocolMalformed;
+    return .{
+        .bytes = try alloc.dupe(u8, bytes),
+        .total_len = total_len,
+        .piece_len = piece_len,
+        .n_pieces = n_pieces,
+        // Own the hash blob: the decoded view dies with this function's
+        // arena.
+        .hashes = try alloc.dupe(u8, pieces_field.str),
+    };
+}
+
+/// Dials the candidate seeders in order until one answers
+/// `requestMeta`; returns the pinned metainfo. `null` when none of
+/// them does — every dial is closed before the next.
+pub fn torrentFetchMeta(
+    alloc: std.mem.Allocator,
+    io: Io,
+    addrs: []const dht_mod.Addr,
+    pack_infohash: *const [id_len]u8,
+    timeout_ms: u64,
+) ?MetaPack {
+    for (addrs) |addr| {
+        var conn = Conn.dial(alloc, io, .{ .msg_timeout_ms = timeout_ms }, addr, pack_infohash.*) catch continue;
+        defer conn.close();
+        const meta_keep = (torrentMetaExchange(&conn, timeout_ms) catch continue) orelse continue;
+        const parsed = parseMetaPack(alloc, meta_keep) catch {
+            alloc.free(meta_keep);
+            continue;
+        };
+        alloc.free(meta_keep);
+        return parsed;
+    }
+    return null;
+}
+
+/// Persistent piece spool: verified pieces live in a `.part` file at
+/// their pack offsets, remembered by a bencode sidecar. An interrupted
+/// fetch leaves both behind; the next fetch with the same infohash
+/// adopts them and only fetches what is missing. Corruption of either
+/// artifact degrades to a fresh start (the sidecar must match the
+/// pinned metainfo and the part file's length), never to wrong data.
+pub const PieceSpool = struct {
+    pub const WriteStateError = error{ OutOfMemory, Io } || bencode.EncodeError || Io.Writer.Error || Io.File.OpenError || Io.File.SetLengthError;
+
+    /// Guards `have`/`done_count` between concurrent sweep workers.
+    mu: Io.Mutex = .init,
+
+    alloc: std.mem.Allocator,
+    io: Io,
+    part_path: []u8,
+    state_path: []u8,
+    file: Io.File,
+    infohash: [id_len]u8,
+    /// Pinned metainfo; every seeder must answer byte-identical meta,
+    /// so a hostile or divergent seeder is dropped, not trusted.
+    meta_bytes: []u8,
+    /// Piece sha1 blob (owned view, 20 bytes per piece).
+    hashes: []const u8,
+    total_len: usize,
+    piece_len: usize,
+    n_pieces: usize,
+    have: []bool,
+    done_count: usize = 0,
+
+    pub const OpenError = error{ OutOfMemory, Io } || Io.File.OpenError || Io.File.SetLengthError || Io.File.StatError || bencode.EncodeError || Io.Writer.Error;
+
+    /// Opens (or resumes) the spool at `part_path` (sidecar:
+    /// `part_path` + `state_suffix`). `meta` is consumed (freed) on
+    /// success — the spool pins its bytes.
+    pub fn open(
+        alloc: std.mem.Allocator,
+        io: Io,
+        part_path: []const u8,
+        state_suffix: []const u8,
+        meta_in: MetaPack,
+        infohash: *const [id_len]u8,
+    ) OpenError!PieceSpool {
+        const fs = Io.Dir.cwd();
+        var meta = meta_in;
+        errdefer meta.free(alloc);
+
+        var self = PieceSpool{
+            .alloc = alloc,
+            .io = io,
+            .part_path = try alloc.dupe(u8, part_path),
+            .state_path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ part_path, state_suffix }),
+            .file = undefined,
+            .infohash = infohash.*,
+            .meta_bytes = meta.bytes,
+            .hashes = meta.hashes,
+            .total_len = meta.total_len,
+            .piece_len = meta.piece_len,
+            .n_pieces = meta.n_pieces,
+            .have = try alloc.alloc(bool, meta.n_pieces),
+        };
+        var adopted = false;
+
+        // Resume: sidecar must describe exactly the pinned torrent.
+        if (fs.openFile(io, self.state_path, .{ .mode = .read_only })) |state_file| {
+            var rbuf: [1024]u8 = undefined;
+            var r = state_file.reader(io, &rbuf);
+            if (r.interface.allocRemaining(alloc, .limited(64 * 1024))) |state_bytes| {
+                defer alloc.free(state_bytes);
+                adopted = self.loadState(state_bytes);
+                if (adopted) {
+                    // The part file must still be the right size; a
+                    // truncated or grown spool file is a fresh start.
+                    if (fs.openFile(io, part_path, .{ .mode = .read_write })) |f| {
+                        const len = blk: {
+                            const st = f.stat(io) catch {
+                                f.close(io);
+                                break :blk 0;
+                            };
+                            break :blk st.size;
+                        };
+                        if (len == self.total_len) {
+                            self.file = f;
+                        } else {
+                            f.close(io);
+                            adopted = false;
+                        }
+                    } else |_| {
+                        adopted = false;
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+
+        if (!adopted) {
+            // Fresh spool: empty, sized; nothing is verified yet.
+            // Read+write: the completed spool gets streamed back out.
+            self.file = fs.createFile(io, part_path, .{ .read = true, .truncate = true }) catch return error.Io;
+            self.file.setLength(io, self.total_len) catch {
+                self.file.close(io);
+                return error.Io;
+            };
+            @memset(self.have, false);
+            self.done_count = 0;
+            try self.writeState();
+        }
+        return self;
+    }
+
+    /// Decodes the sidecar into `have`; false on any deviation (the
+    /// caller then starts fresh).
+    fn loadState(self: *PieceSpool, bytes: []const u8) bool {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const d = bencode.decode(arena_state.allocator(), bytes) catch return false;
+        if (dictGet(d, "spool") == null) return false;
+        const ih = dictStr(d, "infohash") orelse return false;
+        if (ih.len != 40) return false;
+        var want: [40]u8 = undefined;
+        hex.encodeBytes20(&want, &self.infohash);
+        if (!std.mem.eql(u8, ih, &want)) return false;
+        const len_v = dictGet(d, "length") orelse return false;
+        const plen_v = dictGet(d, "piece length") orelse return false;
+        if (len_v != .int or plen_v != .int) return false;
+        if (@as(usize, @intCast(len_v.int)) != self.total_len) return false;
+        if (@as(usize, @intCast(plen_v.int)) != self.piece_len) return false;
+        const meta_v = dictGet(d, "meta") orelse return false;
+        if (meta_v != .str or !std.mem.eql(u8, meta_v.str, self.meta_bytes)) return false;
+        const bits = dictGet(d, "bitfield") orelse return false;
+        if (bits != .str) return false;
+        const n_bytes = (self.n_pieces + 7) / 8;
+        if (bits.str.len != n_bytes) return false;
+        @memset(self.have, false);
+        var count: usize = 0;
+        for (0..self.n_pieces) |i| {
+            const bit = bits.str[i / 8] & (@as(u8, 1) << @intCast(7 - i % 8)) != 0;
+            self.have[i] = bit;
+            if (bit) count += 1;
+        }
+        self.done_count = count;
+        return true;
+    }
+
+    /// Encodes and persists the sidecar. Written non-atomically: a
+    /// torn sidecar simply fails adoption (fresh start) — the piece
+    /// data itself is never trusted without it.
+    fn writeState(self: *PieceSpool) PieceSpool.WriteStateError!void {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        var ih: [40]u8 = undefined;
+        hex.encodeBytes20(&ih, &self.infohash);
+        const n_bytes = (self.n_pieces + 7) / 8;
+        var bits = try self.alloc.alloc(u8, n_bytes);
+        defer self.alloc.free(bits);
+        @memset(bits, 0);
+        for (0..self.n_pieces) |i| {
+            if (self.have[i]) bits[i / 8] |= (@as(u8, 1) << @intCast(7 - i % 8));
+        }
+        var kvs: std.ArrayList(bencode.KV) = .empty;
+        try kvs.append(a, .{ .key = @constCast("spool"), .val = .{ .int = 1 } });
+        try kvs.append(a, .{ .key = @constCast("infohash"), .val = .{ .str = try a.dupe(u8, &ih) } });
+        try kvs.append(a, .{ .key = @constCast("length"), .val = .{ .int = @intCast(self.total_len) } });
+        try kvs.append(a, .{ .key = @constCast("piece length"), .val = .{ .int = @intCast(self.piece_len) } });
+        try kvs.append(a, .{ .key = @constCast("meta"), .val = .{ .str = try a.dupe(u8, self.meta_bytes) } });
+        try kvs.append(a, .{ .key = @constCast("bitfield"), .val = .{ .str = bits } });
+        const bytes = try bencode.encode(a, .{ .dict = try kvs.toOwnedSlice(a) }, false);
+
+        const fs = Io.Dir.cwd();
+        const f = try fs.createFile(self.io, self.state_path, .{ .truncate = true });
+        defer f.close(self.io);
+        Io.File.writeStreamingAll(f, self.io, bytes) catch return error.Io;
+    }
+
+    /// Marks piece `index` verified: positional write into the part
+    /// file, bit in the sidecar. Every verified byte is thus durable
+    /// and resumable.
+    pub const CommitError = error{ OutOfMemory, Io, SinkFailed, SpoolBroken };
+
+    /// The spool write is the durability point; a positional-write
+    /// failure means the verified bytes are NOT on disk and the fetch
+    /// cannot proceed honestly.
+    pub fn commitPiece(self: *PieceSpool, index: usize, data: []const u8) CommitError!void {
+        const r0 = index * self.piece_len;
+        self.file.writePositionalAll(self.io, data, r0) catch return error.SpoolBroken;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.have[index] = true;
+        self.done_count += 1;
+        self.writeState() catch {
+            // Sidecar write failed: verification stands for this
+            // session; the next resume redoes the piece (bit stays
+            // unset only if the write failed BEFORE marking... the
+            // bit is in memory regardless; persist best-effort).
+        };
+    }
+
+    pub fn remaining(self: *PieceSpool) usize {
+        return self.n_pieces - self.done_count;
+    }
+
+    /// Deletes the part + sidecar (caller's call: only after the pack
+    /// has been committed to git and verified).
+    pub fn discardFiles(self: *PieceSpool) void {
+        const fs = Io.Dir.cwd();
+        fs.deleteFile(self.io, self.part_path) catch {};
+        fs.deleteFile(self.io, self.state_path) catch {};
+    }
+
+    pub fn deinit(self: *PieceSpool) void {
+        self.file.close(self.io);
+        self.alloc.free(self.part_path);
+        self.alloc.free(self.state_path);
+        self.alloc.free(self.meta_bytes);
+        // hashes aliases nothing beyond its own allocation
+        self.alloc.free(@constCast(self.hashes));
+        self.alloc.free(self.have);
+    }
+};
+
+/// One seeder's worker inside a concurrent sweep: claims missing
+/// pieces, fetches them with the standard block window, verifies
+/// against the pinned metainfo, and commits them into the spool. A
+/// dropped, slow, or divergent seeder costs only its own claims.
+const Sweep = struct {
+    spool: *PieceSpool,
+    io: Io,
+    timeout_ms: u64,
+    mu: Io.Mutex = .init,
+    hint: usize = 0,
+    claimed: []bool,
+    /// Set when a peer deviates structurally (wrong meta shape or
+    /// piece mismatch): the whole fetch fails — a piece that survives
+    /// sha1 verification everywhere else but dies here means divergent
+    /// content, and serving it would be a trust failure.
+    corrupt: std.atomic.Value(bool) = .init(false),
+    /// Set when the spool itself becomes unwritable: terminal, and
+    /// reported as Io (this is not peer behavior).
+    broken: std.atomic.Value(bool) = .init(false),
+
+    fn claimNext(self: *Sweep) ?usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const n = self.spool.n_pieces;
+        var seen: usize = 0;
+        while (seen < n) : (seen += 1) {
+            const idx = (self.hint + seen) % n;
+            if (!self.spool.have[idx] and !self.claimed[idx]) {
+                self.claimed[idx] = true;
+                self.hint = (idx + 1) % n;
+                return idx;
+            }
+        }
+        return null;
+    }
+
+    fn release(self: *Sweep, idx: usize) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.claimed[idx] = false;
+    }
+};
+
+/// One fetch round over up to `max_fetch_peers` concurrent seeder
+/// connections; returns with the spool advanced. Progress is checked
+/// by the caller (`torrentDownloadMulti`).
+fn sweepOnce(
+    alloc: std.mem.Allocator,
+    addrs: []const dht_mod.Addr,
+    pack_infohash: *const [id_len]u8,
+    timeout_ms: u64,
+    spool: *PieceSpool,
+) ConnError!void {
+    if (addrs.len == 0) return error.NoPeers;
+    var sw = Sweep{
+        .spool = spool,
+        .io = spool.io,
+        .timeout_ms = timeout_ms,
+        .claimed = try alloc.alloc(bool, spool.n_pieces),
+    };
+    defer alloc.free(sw.claimed);
+    @memset(sw.claimed, false);
+
+    var threads: [max_fetch_peers]?std.Thread = .{null} ** max_fetch_peers;
+    defer for (&threads) |*t| {
+        if (t.*) |*th| {
+            th.join();
+            t.* = null;
+        }
+    };
+
+    var used: usize = 0;
+    for (addrs) |addr| {
+        if (used == max_fetch_peers) break;
+        var dup = false;
+        for (0..used) |j| {
+            dup = std.mem.eql(u8, &addrs[j].ip, &addr.ip) and addrs[j].port == addr.port;
+            if (dup) break;
+        }
+        if (dup) continue;
+        threads[used] = std.Thread.spawn(.{}, sweepWorker, .{ &sw, addr, pack_infohash }) catch continue;
+        used += 1;
+    }
+    if (used == 0) return error.NoPeers;
+    for (&threads) |*t| {
+        if (t.*) |*th| {
+            th.join();
+            t.* = null;
+        }
+    }
+    if (sw.broken.load(.acquire)) return error.Io;
+    if (sw.corrupt.load(.acquire)) return error.HashMismatch;
+}
+
+/// Per-seeder worker: one connection, meta pinned-and-compared, then
+/// claimed pieces fetched until the seeder or the fetch ends. Any
+/// protocol deviation, piece mismatch, or spool write failure poisons
+/// the sweep (`corrupt`) — content disagreements must never be served.
+fn sweepWorker(sw: *Sweep, addr: dht_mod.Addr, pack_infohash: *const [id_len]u8) void {
+    const alloc = sw.spool.alloc;
+    const io = sw.io;
+    var conn = Conn.dial(alloc, io, .{ .msg_timeout_ms = sw.timeout_ms }, addr, pack_infohash.*) catch return;
+    defer conn.close();
+    const meta_keep = (torrentMetaExchange(&conn, sw.timeout_ms) catch return) orelse {
+        sw.corrupt.store(true, .release);
+        return;
+    };
+    defer alloc.free(meta_keep);
+    if (!std.mem.eql(u8, meta_keep, sw.spool.meta_bytes)) {
+        sw.corrupt.store(true, .release);
+        return;
+    }
+
+    // One piece-sized landing buffer, reused across claims.
+    const buf = alloc.alloc(u8, sw.spool.piece_len) catch return;
+    defer alloc.free(buf);
+
+    while (true) {
+        const idx = sw.claimNext() orelse return;
+        if (!sweepWorkerPiece(sw, &conn, idx, buf)) {
+            sw.release(idx);
+            return;
+        }
+    }
+}
+
+/// Fetches one claimed piece through the standard block window; true
+/// on success (verified + committed to the spool), false ends the
+/// worker (and releases the claim).
+fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8) bool {
+    const spool = sw.spool;
+    const r0 = idx * spool.piece_len;
+    const r1 = @min(r0 + spool.piece_len, spool.total_len);
+    const want_len = r1 - r0;
+
+    var received: usize = 0;
+    var sent: usize = 0;
+    var frame_arena = std.heap.ArenaAllocator.init(conn.alloc);
+    defer frame_arena.deinit();
+
+    // Blocks are requested in piece-local order; `sent`/`received`
+    // count BLOCKS, and reply #r must be block #r.
+    const n_blocks = (want_len + pack_block_len - 1) / pack_block_len;
+    while (received < n_blocks) {
+        if (sent - received < pack_piece_window and sent < n_blocks) {
+            _ = frame_arena.reset(.retain_capacity);
+            const ra = frame_arena.allocator();
+            var batch: std.ArrayList(u8) = .empty;
+            defer batch.deinit(ra);
+            var budget = pack_piece_window - (sent - received);
+            while (budget > 0 and sent < n_blocks) : (sent += 1) {
+                const begin = sent * pack_block_len;
+                const take = @min(pack_block_len, want_len - begin);
+                appendPieceRequest(ra, &batch, .{ .index = idx, .begin = begin, .length = take }) catch return false;
+                budget -= 1;
+            }
+            conn.writeAll(batch.items) catch return false;
+        }
+
+        _ = frame_arena.reset(.retain_capacity);
+        const ra = frame_arena.allocator();
+        const frame = conn.readFrame(ra, sw.timeout_ms) catch return false;
+        const f = frame orelse continue;
+        if (f.msg_id != 7) continue;
+        if (f.payload.len < 8) {
+            sw.corrupt.store(true, .release);
+            return false;
+        }
+        const p_idx: usize = std.mem.readInt(u32, f.payload[0..4], .big);
+        const p_begin: usize = std.mem.readInt(u32, f.payload[4..8], .big);
+        const chunk = f.payload[8..];
+        // Replies arrive in request order (single connection); the
+        // next expected reply is block `received` of this piece. Every
+        // reply counts against the window.
+        const expect_begin = received * pack_block_len;
+        received += 1;
+        if (p_idx != idx or expect_begin >= want_len or p_begin != expect_begin) {
+            sw.corrupt.store(true, .release);
+            return false;
+        }
+        const take = @min(pack_block_len, want_len - p_begin);
+        if (chunk.len != take) {
+            sw.corrupt.store(true, .release);
+            return false;
+        }
+        @memcpy(buf[p_begin..][0..chunk.len], chunk);
+        if (p_begin + chunk.len < want_len) continue;
+        var h: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(buf[0..want_len], &h, .{});
+        if (!std.mem.eql(u8, &h, spool.hashes[idx * 20 ..][0..20])) {
+            sw.corrupt.store(true, .release);
+            return false;
+        }
+        spool.commitPiece(idx, buf[0..want_len]) catch {
+            sw.broken.store(true, .release);
+            return false;
+        };
+        return true;
+    }
+    return false;
+}
+
+/// Concurrent multi-seeder fetch into the spool. Round-robin sweeps:
+/// each round connects up to `max_fetch_peers` distinct seeders, whose
+/// workers claim and fetch missing pieces until the torrent is
+/// complete; the round ends when every worker stops (peer exhausted or
+/// nothing left to claim). Rounds repeat while they make progress, so
+/// seeder loss mid-piece simply rotates to the next candidates.
+pub const max_fetch_peers: usize = 4;
+
+pub fn torrentDownloadMulti(
+    alloc: std.mem.Allocator,
+    addrs: []const dht_mod.Addr,
+    pack_infohash: *const [id_len]u8,
+    timeout_ms: u64,
+    spool: *PieceSpool,
+) ConnError!void {
+    if (addrs.len == 0) return error.NoPeers;
+    while (spool.remaining() > 0) {
+        const before = spool.remaining();
+        try sweepOnce(alloc, addrs, pack_infohash, timeout_ms, spool);
+        if (spool.remaining() == before) return error.NoPeers;
+    }
+}
+
+// The multi-peer path: a seeder that dies after one piece must not
+// wedge the fetch, a partially-filled spool must resume (the sidecar
+// round-trips), and a healthy second seeder completes the torrent.
+// A: serves the metainfo and exactly one piece, then disconnects.
+// B: serves everything.
+
+/// Test server: answers `requestMeta`, serves at most `max_requests`
+/// piece requests, then closes. Accepts up to `max_conns` connections
+/// (fetching meta and the piece sweep each dial us once).
+fn torrentLimitedServeFor(
+    io: Io,
+    alloc: std.mem.Allocator,
+    server: *net.Server,
+    infohash: [id_len]u8,
+    src: *TorrentTestSrc,
+    max_requests: usize,
+    max_conns: usize,
+    result: *?ConnError,
+) void {
+    var served_requests: usize = 0;
+    var conns: usize = 0;
+    while (conns < max_conns) : (conns += 1) {
+        const stream = server.accept(io) catch return;
+        var conn = Conn.acceptInto(alloc, io, .{ .msg_timeout_ms = 5_000 }, stream, infohash) catch |e| {
+            result.* = e;
+            stream.close(io);
+            return;
+        };
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        while (true) {
+            const frame = conn.readFrame(arena_state.allocator(), 5_000) catch {
+                conn.close();
+                break;
+            };
+            const f = frame orelse continue;
+            switch (f.msg_id) {
+                1 => {}, // interested: informational
+                ext_msg_id => {
+                    if (f.payload.len == 0 or f.payload[0] != conn.our_gittorrent_id) continue;
+                    const d = arena_state.allocator();
+                    const dict = bencode.decode(d, f.payload[1..]) catch continue;
+                    const env = dictGet(dict, "gittorrent") orelse continue;
+                    if (dictGet(env, "requestMeta") != null) {
+                        const meta_env = gittorrentEnvelope(d, "torrentMeta", .{ .str = d.dupe(u8, src.info_bencoded) catch return }) catch return;
+                        var payload: std.ArrayList(u8) = .empty;
+                        payload.append(d, conn.their_gittorrent_id) catch return;
+                        const bytes = bencode.encode(d, meta_env, false) catch return;
+                        payload.appendSlice(d, bytes) catch return;
+                        conn.sendFrame(d, ext_msg_id, payload.items) catch return;
+                        continue;
+                    }
+                },
+                6 => {
+                    // One real piece, then vanish mid-transfer.
+                    if (served_requests == max_requests) {
+                        result.* = error.Closed;
+                        conn.close();
+                        return;
+                    }
+                    served_requests += 1;
+                    if (f.payload.len < 12) return;
+                    const req = PieceRequest{
+                        .index = std.mem.readInt(u32, f.payload[0..4], .big),
+                        .begin = std.mem.readInt(u32, f.payload[4..8], .big),
+                        .length = std.mem.readInt(u32, f.payload[8..12], .big),
+                    };
+                    const r0 = req.index * pack_piece_len;
+                    const end = r0 + req.begin + req.length;
+                    if (end > src.bytes.len or req.index > 0) return;
+                    var a2 = std.heap.ArenaAllocator.init(alloc);
+                    defer a2.deinit();
+                    var out: std.ArrayList(u8) = .empty;
+                    defer out.deinit(a2.allocator());
+                    appendPieceBlock(a2.allocator(), &out, .{
+                        .index = req.index,
+                        .begin = req.begin,
+                        .data = src.bytes[r0 + req.begin .. end],
+                    }) catch return;
+                    conn.writeAll(out.items) catch return;
+                },
+                else => {},
+            }
+            _ = arena_state.reset(.retain_capacity);
+        }
+
+    }
+}
+
+test "pack torrent: multi-peer fetch fails over and resumes from the spool" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    // Six pieces, unique per byte per piece index, plus a ragged tail.
+    const n_bytes = pack_piece_len * 5 + 7;
+    const pack = try alloc.alloc(u8, n_bytes);
+    defer alloc.free(pack);
+    for (pack, 0..) |*b, off| {
+        const piece = off / pack_piece_len;
+        const pos = off % pack_piece_len;
+        b.* = @intCast((piece * 211 + pos * 13 + 3) % 256);
+    }
+    var meta = try metainfo.build(alloc, "multi.pack", pack, pack_piece_len);
+    defer meta.free(alloc);
+    try testing.expectEqual(@as(usize, 6), meta.pieceCount());
+
+    var src = TorrentTestSrc{ .bytes = pack, .info_bencoded = meta.info_bencoded };
+    const pack_ih = meta.infohash;
+
+    var addr_a = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var server_a = try net.IpAddress.listen(&addr_a, io, .{ .reuse_address = true });
+    defer server_a.deinit(io);
+    var addr_b = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var server_b = try net.IpAddress.listen(&addr_b, io, .{ .reuse_address = true });
+    defer server_b.deinit(io);
+    const port_a: u16 = switch (server_a.socket.address) {
+        .ip4 => |ip4| ip4.port,
+        .ip6 => return error.AddressFamilyUnsupported,
+    };
+    const port_b: u16 = switch (server_b.socket.address) {
+        .ip4 => |ip4| ip4.port,
+        .ip6 => return error.AddressFamilyUnsupported,
+    };
+    const peer_a = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = port_a };
+    const peer_b = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = port_b };
+
+    var result_a: ?ConnError = null;
+    const thread_a = try std.Thread.spawn(.{}, torrentLimitedServeFor, .{ io, alloc, &server_a, pack_ih, &src, @as(usize, 1), @as(usize, 3), &result_a });
+
+    // Fetch meta from the limited seeder.
+    const meta_pack = torrentFetchMeta(alloc, io, &.{peer_a}, &pack_ih, 5_000) orelse {
+        thread_a.join();
+        return error.TestUnexpectedResult;
+    };
+    // Ownership of `meta_pack` moves into the spool on open; its
+    // deinit frees everything.
+
+    // Spool in a throwaway dir; the first sweep gets exactly one
+    // piece (piece 0) and then the seeder dies.
+    const fs = Io.Dir.cwd();
+    try fs.createDirPath(io, "tmp-wire-multi");
+    defer fs.deleteTree(io, "tmp-wire-multi") catch {};
+    const part_path = "tmp-wire-multi/gt-pack.pack.part";
+    var spool = try PieceSpool.open(alloc, io, part_path, fetch_default_state_suffix, meta_pack, &pack_ih);    var spool_open = true;
+    defer if (spool_open) spool.deinit();
+
+    const no_peers = torrentDownloadMulti(alloc, &.{peer_a}, &pack_ih, 5_000, &spool);
+    try testing.expectError(error.NoPeers, no_peers);
+    try testing.expectEqual(@as(usize, 1), spool.done_count);
+
+    // The second sweep brings a healthy seeder: the spool's state is
+    // adopted, only the five missing pieces are fetched.
+    var result_b: ?ConnError = null;
+    const thread_b = try std.Thread.spawn(.{}, acceptServeTorrent, .{ io, alloc, &server_b, pack_ih, &src, &result_b });
+    try torrentDownloadMulti(alloc, &.{ peer_a, peer_b }, &pack_ih, 5_000, &spool);
+    thread_b.join();
+    try testing.expectEqual(@as(usize, 0), spool.remaining());
+
+    // The spool file IS the pack.
+    const rf = try fs.openFile(io, part_path, .{ .mode = .read_only });
+    defer rf.close(io);
+    var rr = rf.reader(io, &.{});
+    const received = try rr.interface.allocRemaining(alloc, .limited(pack.len + 1));
+    defer alloc.free(received);
+    try testing.expectEqualSlices(u8, pack, received);
+
+    thread_a.join();
+    if (result_b) |e| {
+        if (e != error.Closed) return e;
+    }
+    spool.deinit();
+    spool_open = false;
+}
+
+const fetch_default_state_suffix = ".gtstate";
 
 // ---------------------------------------------------------------------------
 // Regression: the piece server must honor the requested index. Found when

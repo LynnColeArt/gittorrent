@@ -376,26 +376,16 @@ pub fn cloneFromMagnet(
         verified = true;
     }
 
-    // Git plumbing: fresh repository, then the pack streams into
-    // `git index-pack --stdin` as pieces verify — git indexes while we
-    // download and commits the pack only on a clean stream end. The
-    // profile cross-check above runs FIRST, so a publisher mismatch
-    // never downloads anything.
+    // Git plumbing: fresh repository, then the pack is fetched by the
+    // multi-seeder spool path and fed into `git index-pack --stdin`.
+    // The profile cross-check above runs FIRST, so a publisher
+    // mismatch never downloads anything.
     {
         const fs = Io.Dir.cwd();
         fs.createDirPath(io, target_dir) catch return error.Io;
     }
     try runPlainGit(alloc, io, &.{ "init", "-q", target_dir });
-    const git_dir = try std.fmt.allocPrint(arena, "{s}/.git", .{target_dir});
-    const index_argv = [_][]const u8{ "git", "--git-dir", git_dir, "index-pack", "--stdin" };
-    var ip = packdriver.indexPackStdinStart(io, &index_argv) catch return error.GitFailed;
-    var done = false;
-    defer if (!done) ip.abandon(io);
-    var wbuf: [8192]u8 = undefined;
-    var w = ip.child.stdin.?.writer(io, &wbuf);
-    try fetchPackInto(alloc, io, node, arena, params, &w.interface);
-    ip.finish(io, &w.interface) catch return error.GitFailed;
-    done = true;
+    try fetchPackMagnet(alloc, io, node, arena, params, target_dir);
 
     var head_out: ?[hex_len]u8 = null;
     if (params.head_hex) |head| {
@@ -433,47 +423,80 @@ pub fn cloneFromMagnet(
 /// `x.pe` hints as fallback. Verified pieces stream into `w` in pack
 /// order (stage-2 fetcher feeds `git index-pack --stdin`; nothing
 /// pack-sized in memory).
-fn fetchPackInto(
+/// Fetches the pack torrent behind `params` into the target pack file
+/// (persistent spool: multi-seeder piece retrieval with resume), then
+/// feeds it into `git index-pack --stdin` via fetch.fetchPackToGit.
+fn fetchPackMagnet(
     alloc: std.mem.Allocator,
     io: Io,
     node: *dht_mod.Dht,
     arena: std.mem.Allocator,
     params: Params,
-    w: *std.Io.Writer,
+    target_dir: []const u8,
+) MagnetError!void {
+    var addrs: std.ArrayList(dht_mod.Addr) = .empty;
+    defer addrs.deinit(arena);
+    try gatherAddrs(node, arena, params, &addrs);
+    if (addrs.items.len == 0) return error.NoPeers;
+
+    var ih20: [id_len]u8 = undefined;
+    hex.decodeBytes20(&ih20, &params.infohash_hex) catch return error.BadMagnet;
+
+    const git_dir = try std.fmt.allocPrint(arena, "{s}/.git", .{target_dir});
+    const part_path = try std.fmt.allocPrint(arena, "{s}/.git/objects/pack/gt-magnet.pack.part", .{target_dir});
+    const index_argv = try arena.dupe([]const u8, &[_][]const u8{ "git", "--git-dir", git_dir, "index-pack", "--stdin" });
+    const fetch_mod = @import("fetch.zig");
+    fetch_mod.fetchPackToGit(
+        alloc,
+        io,
+        addrs.items,
+        &ih20,
+        index_argv,
+        part_path,
+        fetch_mod.default_state_suffix,
+        5_000,
+    ) catch |e| return switch (e) {
+        error.NoPeers => error.NoPeers,
+        else => error.Io,
+    };
+}
+
+/// Candidate seeders for one pack torrent: DHT discovery first (the
+/// seeder announces its pack torrents), `x.pe` hints as fallback.
+/// Deduplicated; capped only by the swarm.
+fn gatherAddrs(
+    node: *dht_mod.Dht,
+    arena: std.mem.Allocator,
+    params: Params,
+    out: *std.ArrayList(dht_mod.Addr),
 ) MagnetError!void {
     var ih20: [id_len]u8 = undefined;
     hex.decodeBytes20(&ih20, &params.infohash_hex) catch return error.BadMagnet;
 
-    var addrs: std.ArrayList(dht_mod.Addr) = .empty;
-    defer addrs.deinit(arena);
-
     const res = try node.getPeers(ih20, true);
     defer node.freeResult(res);
     for (res.peers) |peer| {
-        try addrs.append(arena, .{ .ip = peer.addr.ip, .port = peer.addr.port });
+        var dup = false;
+        for (out.items) |a| {
+            dup = std.mem.eql(u8, &a.ip, &peer.addr.ip) and a.port == peer.addr.port;
+            if (dup) break;
+        }
+        if (!dup) try out.append(arena, .{ .ip = peer.addr.ip, .port = peer.addr.port });
     }
     // x.pe hints as fallback when the DHT came up empty for us.
-    if (addrs.items.len == 0) {
+    if (out.items.len == 0) {
         for (params.peer_hints) |hint| {
             const colon = std.mem.lastIndexOfScalar(u8, hint, ':') orelse continue;
             const port = std.fmt.parseInt(u16, hint[colon + 1 ..], 10) catch continue;
             const ip4 = net.Ip4Address.parse(hint[0..colon], port) catch continue;
-            try addrs.append(arena, .{ .ip = ip4.bytes, .port = ip4.port });
+            var dup = false;
+            for (out.items) |a| {
+                dup = std.mem.eql(u8, &a.ip, &ip4.bytes) and a.port == ip4.port;
+                if (dup) break;
+            }
+            if (!dup) try out.append(arena, .{ .ip = ip4.bytes, .port = ip4.port });
         }
     }
-    if (addrs.items.len == 0) return error.NoPeers;
-
-    // Per-peer fresh downloads: a mid-transfer failure (timeout, hash
-    // mismatch, seeder disappearance) tries the next seeder from
-    // scratch — git receives nothing from a failed attempt (broken
-    // stream aborts index-pack before any object commits).
-    var fed = false;
-    for (addrs.items) |addr| {
-        wire.torrentDownloadIntoStream(alloc, io, addr, &ih20, 5_000, w) catch continue;
-        fed = true;
-        break;
-    }
-    if (!fed) return error.NoPeers;
 }
 
 /// Runs git against the freshly built repository. `--git-dir`/`--work-

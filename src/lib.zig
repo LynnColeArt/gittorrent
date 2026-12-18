@@ -17,6 +17,8 @@ pub const helper = @import("helper.zig");
 pub const hex = @import("hex.zig");
 pub const magnet = @import("magnet.zig");
 pub const project = @import("project.zig");
+pub const fetch = @import("fetch.zig");
+pub const wire = @import("wire.zig");
 
 test {
     _ = bencode;
@@ -30,4 +32,6 @@ test {
     _ = hex;
     _ = magnet;
     _ = project;
+    _ = fetch;
+    _ = wire;
 }
