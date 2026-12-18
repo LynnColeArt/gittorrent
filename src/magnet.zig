@@ -36,6 +36,7 @@ const bencode = @import("bencode.zig");
 const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
 const packdriver = @import("packdriver.zig");
+const hex = @import("hex.zig");
 const helper = @import("helper.zig");
 
 const hex_len: usize = 40; // sha1 hex form
@@ -119,7 +120,7 @@ pub fn parse(arena: std.mem.Allocator, uri: []const u8) MagnetError!Params {
     // infohash_hex carries hex CHARACTERS (same as build's input), not
     // raw digest bytes; DHT consumers hex-decode locally.
     for (xt_value, 0..) |c, i| {
-        _ = hexDigit(c) orelse return error.BadMagnet;
+        if (!hex.isHexChar(c)) return error.BadMagnet;
         params.infohash_hex[i] = c;
     }
 
@@ -136,7 +137,7 @@ pub fn parse(arena: std.mem.Allocator, uri: []const u8) MagnetError!Params {
             if (value.len != hex_len) return error.BadMagnet;
             var u: [hex_len]u8 = undefined;
             for (value, 0..) |c, i| {
-                _ = hexDigit(c) orelse return error.BadMagnet;
+                if (!hex.isHexChar(c)) return error.BadMagnet;
                 u[i] = c;
             }
             params.publisher_hex = u;
@@ -146,7 +147,7 @@ pub fn parse(arena: std.mem.Allocator, uri: []const u8) MagnetError!Params {
             if (value.len != hex_len) return error.BadMagnet;
             var h: [hex_len]u8 = undefined;
             for (value, 0..) |c, i| {
-                _ = hexDigit(c) orelse return error.BadMagnet;
+                if (!hex.isHexChar(c)) return error.BadMagnet;
                 h[i] = c;
             }
             params.head_hex = h;
@@ -161,32 +162,7 @@ pub fn parse(arena: std.mem.Allocator, uri: []const u8) MagnetError!Params {
     return params;
 }
 
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
 /// 40 hex characters -> 20 bytes. False on a non-hex character.
-fn decodeHex40(out: *[id_len]u8, chars: *const [hex_len]u8) bool {
-    for (0..id_len) |i| {
-        const hi = hexDigit(chars[i * 2]) orelse return false;
-        const lo = hexDigit(chars[i * 2 + 1]) orelse return false;
-        out[i] = hi * 16 + lo;
-    }
-    return true;
-}
-
-fn encodeHex40(out: *[hex_len]u8, bytes: *const [id_len]u8) void {
-    const digits = "0123456789abcdef";
-    for (bytes, 0..) |b, i| {
-        out[i * 2] = digits[b >> 4];
-        out[i * 2 + 1] = digits[b & 0xf];
-    }
-}
 
 fn appendEncoded(arena: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) error{OutOfMemory}!void {
     for (raw) |c| {
@@ -207,8 +183,8 @@ fn percentDecode(arena: std.mem.Allocator, raw: []const u8) MagnetError![]const 
     var i: usize = 0;
     while (i < raw.len) {
         if (raw[i] == '%' and i + 2 < raw.len) {
-            const hi = hexDigit(raw[i + 1]) orelse return error.BadMagnet;
-            const lo = hexDigit(raw[i + 2]) orelse return error.BadMagnet;
+            const hi = hex.charValue(raw[i + 1]) orelse return error.BadMagnet;
+            const lo = hex.charValue(raw[i + 2]) orelse return error.BadMagnet;
             try out.append(arena, hi * 16 + lo);
             i += 3;
         } else {
@@ -282,7 +258,7 @@ pub fn publish(
     var sha20: [id_len]u8 = undefined;
     var sha_hex: [hex_len]u8 = undefined;
     @memcpy(&sha_hex, &head_hex);
-    if (!decodeHex40(&sha20, &head_hex)) return error.NoValue;
+    hex.decodeBytes20(&sha20, &head_hex) catch return error.NoValue;
 
     // Ask the seeder for the pack torrent's infohash. This also makes
     // the daemon build, cache, and announce the pack, so the printed
@@ -304,7 +280,7 @@ pub fn publish(
     const ih = pack_ih orelse return error.NoPeers;
 
     var ih_hex: [hex_len]u8 = undefined;
-    encodeHex40(&ih_hex, &ih);
+    hex.encodeBytes20(&ih_hex, &ih);
 
     const display = try std.fmt.allocPrint(arena, "{s}@{s}", .{ repo, head_hex[0..7] });
     const magnet = try build(arena, &ih_hex, .{
@@ -463,7 +439,7 @@ fn fetchPack(
     params: Params,
 ) MagnetError![]u8 {
     var ih20: [id_len]u8 = undefined;
-    if (!decodeHex40(&ih20, &params.infohash_hex)) return error.BadMagnet;
+    hex.decodeBytes20(&ih20, &params.infohash_hex) catch return error.BadMagnet;
 
     var addrs: std.ArrayList(dht_mod.Addr) = .empty;
     defer addrs.deinit(arena);

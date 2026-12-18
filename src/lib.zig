@@ -14,6 +14,7 @@ pub const packdriver = @import("packdriver.zig");
 pub const metainfo = @import("metainfo.zig");
 pub const daemon = @import("daemon.zig");
 pub const helper = @import("helper.zig");
+pub const hex = @import("hex.zig");
 pub const magnet = @import("magnet.zig");
 pub const project = @import("project.zig");
 
@@ -26,6 +27,7 @@ test {
     _ = daemon;
     _ = metainfo;
     _ = helper;
+    _ = hex;
     _ = magnet;
     _ = project;
 }

@@ -20,6 +20,7 @@ const Io = std.Io;
 const net = std.Io.net;
 const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
+const hex = @import("hex.zig");
 const bencode = @import("bencode.zig");
 const bep44 = @import("bep44.zig");
 const profile_mod = @import("profile.zig");
@@ -103,23 +104,6 @@ pub const DaemonError = wire.ConnError || packdriver.DriverError || profile_mod.
 // Runtime (file-level functions over *Daemon)
 // ---------------------------------------------------------------------------
 
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        else => null,
-    };
-}
-
-fn hexDecode20(out: *[20]u8, hex: []const u8) error{BadHex}!void {
-    if (hex.len != 40) return error.BadHex;
-    for (0..20) |i| {
-        const hi = hexDigit(hex[i * 2]) orelse return error.BadHex;
-        const lo = hexDigit(hex[i * 2 + 1]) orelse return error.BadHex;
-        out[i] = (hi << 4) | lo;
-    }
-}
-
 const Dir = std.Io.Dir;
 
 /// True when `root/<dir_name>/.git/git-daemon-export-ok` exists
@@ -182,14 +166,6 @@ fn exportedRepoDirs(d: *Daemon, out: *std.ArrayList([]u8)) !void {
 
 const exported_marker_name = "git-daemon-export-ok";
 
-fn encodeHex40(out: *[40]u8, raw: *const [20]u8) void {
-    const digits = "0123456789abcdef";
-    for (raw, 0..) |b, i| {
-        out[i * 2] = digits[b >> 4];
-        out[i * 2 + 1] = digits[b & 0xf];
-    }
-}
-
 pub fn ownPeerPortOf(d: *Daemon) u16 {
     return switch (d.server.socket.address) {
         .ip4 => |a| a.port,
@@ -244,7 +220,7 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
             // the profile map is refname-keyed either way, so old
             // consumers read it without caring.
             var sha20: [20]u8 = undefined;
-            hexDecode20(&sha20, ref.sha_hex) catch continue;
+            hex.decodeBytes20(&sha20, ref.sha_hex[0..40]) catch continue;
             const own_peer = ownPeerPortOf(d);
             _ = d.dht.announcePeer(sha20, own_peer) catch 0;
             var hex40: [40]u8 = undefined;
@@ -282,7 +258,7 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
         // putItem already kept local copies of every shard (the
         // fetcher resolves them via our `get`); remember the root key
         // for the operator banner.
-        encodeHex40(&d.root_key_hex, &result.root_key);
+        hex.encodeBytes20(&d.root_key_hex, &result.root_key);
     }
     return announced_n;
 }
@@ -387,7 +363,7 @@ fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
     const entry_ptr = ensureCachedPack(d, sha_hex) orelse return null;
     const m = entry_ptr.meta orelse return null;
     var ih_hex: [40]u8 = undefined;
-    encodeHex40(&ih_hex, &m.infohash);
+    hex.encodeBytes20(&ih_hex, &m.infohash);
     return .{ .infohash_hex = ih_hex, .info_bencoded = m.info_bencoded, .bytes = entry_ptr.pack };
 }
 

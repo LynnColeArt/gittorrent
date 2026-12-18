@@ -366,6 +366,7 @@ test {
     _ = @import("packdriver.zig");
     _ = @import("metainfo.zig");
     _ = @import("profile.zig");
+    _ = @import("hex.zig");
     _ = @import("magnet.zig");
     _ = @import("project.zig");
     // The library root runs the same test corpus from the lib entry.

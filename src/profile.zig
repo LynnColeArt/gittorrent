@@ -15,6 +15,7 @@ const std = @import("std");
 const bencode = @import("bencode.zig");
 const dht_mod = @import("dht.zig");
 const bep44 = @import("bep44.zig");
+const hex = @import("hex.zig");
 
 const hex_len = 40;
 
@@ -80,15 +81,11 @@ pub const SeqStore = struct {
             const trimmed = std.mem.trim(u8, line, " \r\t\n");
             if (trimmed.len < 42) continue;
             var key_buf: [20]u8 = undefined;
-            const hex = trimmed[0..40];
-            for (hex, 0..) |c, i| {
-                const d = hexDigit(c) orelse continue;
-                if (i % 2 == 0) {
-                    key_buf[i / 2] = d << 4;
-                } else {
-                    key_buf[i / 2] |= d;
-                }
-            }
+            const hex_chars = trimmed[0..40];
+            // A line with a bad key is skipped whole (matches the old
+            // per-digit skip semantics closely enough: any malformed
+            // key never becomes a tracked sequence).
+            hex.decodeCharsToBytes(key_buf[0..], hex_chars) catch continue;
             const seq = std.fmt.parseInt(u64, std.mem.trim(u8, trimmed[41..], " \r\t\n"), 10) catch continue;
             try self.map.put(self.alloc, key_buf, seq);
         }
@@ -111,30 +108,14 @@ pub const SeqStore = struct {
         var it = self.map.iterator();
         var line_buf: [80]u8 = undefined;
         while (it.next()) |e| {
-            var hex: [40]u8 = undefined;
-            encodeHex(&hex, e.key_ptr);
-            const line = std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ hex, e.value_ptr.* }) catch continue;
+            var hex_chars: [40]u8 = undefined;
+            hex.encodeBytes20(&hex_chars, e.key_ptr);
+            const line = std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ hex_chars[0..], e.value_ptr.* }) catch continue;
             try writer.interface.writeAll(line);
         }
         try writer.interface.flush();
     }
 };
-
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        else => null,
-    };
-}
-
-fn encodeHex(out: *[40]u8, raw: *const [20]u8) void {
-    const digits = "0123456789abcdef";
-    for (raw, 0..) |b, i| {
-        out[i * 2] = digits[b >> 4];
-        out[i * 2 + 1] = digits[b & 0xf];
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Publishing and fetching sharded profiles
@@ -221,9 +202,9 @@ pub fn publishProfile(
         var next_hex: ?[hex_len]u8 = null;
         if (i + 1 < pages.items.len) {
             const next_k: [20]u8 = identity.shardItemKey(@intCast(i + 1));
-            var hex: [hex_len]u8 = undefined;
-            encodeHex(&hex, &next_k);
-            next_hex = hex;
+            var next_chars: [hex_len]u8 = undefined;
+            hex.encodeBytes20(&next_chars, &next_k);
+            next_hex = next_chars;
         }
         const value = try encodeShardValue(arena, @intCast(i), if (next_hex) |n| &n else null, page);
 
@@ -306,14 +287,7 @@ pub fn fetchProfile(
         }
         const next_field = dictGet(parsed, "next") orelse break;
         if (next_field != .str or next_field.str.len != hex_len) break;
-        for (next_field.str, 0..) |c, i| {
-            const d = hexDigit(c) orelse return error.CorruptPeerValue;
-            if (i % 2 == 0) {
-                key[i / 2] = d << 4;
-            } else {
-                key[i / 2] |= d;
-            }
-        }
+        hex.decodeCharsToBytes(key[0..20], next_field.str) catch return error.CorruptPeerValue;
     }
     return try copyMergedDeep(allocator, merged.items);
 }

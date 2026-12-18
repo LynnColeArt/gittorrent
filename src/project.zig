@@ -33,6 +33,7 @@ const bencode = @import("bencode.zig");
 const bep44 = @import("bep44.zig");
 const dht_mod = @import("dht.zig");
 const profile_mod = @import("profile.zig");
+const hex = @import("hex.zig");
 
 pub const purpose_label = "hubnot-project-descriptor-v1";
 pub const proto_name = "hubnot-project";
@@ -132,7 +133,7 @@ pub fn publish(
     seq_store.record(&key, seq) catch {};
 
     var out: [40]u8 = undefined;
-    encodeHex40(&out, &key);
+    hex.encodeBytes20(&out, &key);
     return .{ .project_hex = out, .seq = seq };
 }
 
@@ -155,12 +156,7 @@ pub fn fetch(
     project_hex: *const [40]u8,
 ) ProjectError!FetchedDescriptor {
     var key: [20]u8 = undefined;
-    // 40 hex characters = 20 bytes: decode in pairs.
-    for (0..20) |i| {
-        const hi = hexDigit(project_hex[i * 2]) orelse return error.BadDescriptor;
-        const lo = hexDigit(project_hex[i * 2 + 1]) orelse return error.BadDescriptor;
-        key[i] = hi * 16 + lo;
-    }
+    hex.decodeBytes20(&key, project_hex) catch return error.BadDescriptor;
     const item = (try node.getItem(&key)) orelse return error.UnknownProject;
     defer bep44.freeItem(item, node.alloc);
 
@@ -184,17 +180,19 @@ pub fn fetch(
     for (packs_val) |kv| {
         if (kv.val != .str or kv.val.str.len != 40) return error.BadDescriptor;
         var ih: [40]u8 = undefined;
+        var i: usize = 0;
         // infohash_hex carries hex CHARACTERS (like magnet.zig), not
         // decoded digits; validate and copy verbatim.
-        for (kv.val.str, 0..) |c, i| {
-            _ = hexDigit(c) orelse return error.BadDescriptor;
+        for (kv.val.str) |c| {
+            if (!hex.isHexChar(c)) return error.BadDescriptor;
             ih[i] = c;
+            i += 1;
         }
         try packs.append(arena, .{ .refname = try arena.dupe(u8, kv.key), .infohash_hex = ih });
     }
 
     var out_hex: [40]u8 = undefined;
-    encodeHex40(&out_hex, &key);
+    hex.encodeBytes20(&out_hex, &key);
     return .{
         .name = name,
         .head_hex = head_hex,
@@ -228,23 +226,6 @@ fn intDictOf(dict: bencode.Value, key: []const u8) ?[]const bencode.KV {
         if (std.mem.eql(u8, kv.key, key) and kv.val == .dict) return kv.val.dict;
     }
     return null;
-}
-
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
-fn encodeHex40(out: *[40]u8, bytes: *const [20]u8) void {
-    const digits = "0123456789abcdef";
-    for (bytes, 0..) |b, i| {
-        out[i * 2] = digits[b >> 4];
-        out[i * 2 + 1] = digits[b & 0xf];
-    }
 }
 
 // ---------------------------------------------------------------------------

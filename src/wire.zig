@@ -28,6 +28,7 @@ const Io = std.Io;
 const net = std.Io.net;
 const posix = std.posix;
 const bencode = @import("bencode.zig");
+const hex = @import("hex.zig");
 const dht = @import("dht.zig");
 const dht_mod = dht;
 const metainfo = @import("metainfo.zig");
@@ -80,30 +81,15 @@ pub const ConnError = net.IpAddress.ConnectError || bencode.EncodeError || std.m
 
 /// Git commit SHA in GitTorrent's wire form: 40 lowercase hex chars.
 pub fn hexEncode(out: *[hex_len]u8, raw: *const [id_len]u8) void {
-    const digits = "0123456789abcdef";
-    for (raw, 0..) |b, i| {
-        out[i * 2] = digits[b >> 4];
-        out[i * 2 + 1] = digits[b & 0xf];
-    }
+    hex.encodeBytes20(out, raw);
 }
 
-pub fn hexDecode(out: *[id_len]u8, hex: []const u8) error{BadHex}!void {
-    if (hex.len != hex_len) return error.BadHex;
-    var raw: [id_len]u8 = undefined;
-    for (0..id_len) |i| {
-        const hi = hexDigit(hex[i * 2]) orelse return error.BadHex;
-        const lo = hexDigit(hex[i * 2 + 1]) orelse return error.BadHex;
-        raw[i] = (hi << 4) | lo;
-    }
-    out.* = raw;
-}
 
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        else => null,
-    };
+
+pub fn hexDecode(out: *[id_len]u8, hex_chars: []const u8) error{BadHex}!void {
+    // Single shared implementation (src/hex.zig): this wrapper keeps
+    // wire's public API stable.
+    hex.decodeBytes20(out, hex_chars[0..40]) catch return error.BadHex;
 }
 
 /// Peer id of the form "-WW<pkgver>-<12 random chars>".
@@ -177,8 +163,8 @@ fn gittorrentEnvelope(arena: std.mem.Allocator, inner_key: []const u8, inner_val
     }) };
 }
 
-fn hexValue(arena: std.mem.Allocator, hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
-    return .{ .str = try arena.dupe(u8, hex) };
+fn hexValue(arena: std.mem.Allocator, hex_str: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
+    return .{ .str = try arena.dupe(u8, hex_str) };
 }
 
 pub fn askPayload(arena: std.mem.Allocator, sha_hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {

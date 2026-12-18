@@ -25,6 +25,7 @@ const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
 const bencode = @import("bencode.zig");
 const profile_mod = @import("profile.zig");
+const hex = @import("hex.zig");
 const packdriver = @import("packdriver.zig");
 
 const FsError = std.Io.Dir.CreateDirPathError || std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.Writer.Error;
@@ -89,23 +90,6 @@ pub fn parseUrl(rest: []const u8) HelperError!UrlKind {
 // DHT fetch plumbing
 // ---------------------------------------------------------------------------
 
-fn decodeHex20(out: *[20]u8, hex: []const u8) error{BadHex}!void {
-    if (hex.len != hex_len) return error.BadHex;
-    for (0..20) |i| {
-        const hi = hexDigit(hex[i * 2]) orelse return error.BadHex;
-        const lo = hexDigit(hex[i * 2 + 1]) orelse return error.BadHex;
-        out[i] = (hi << 4) | lo;
-    }
-}
-
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        else => null,
-    };
-}
-
 /// Resolves the refs of one repo from the profile at `root_hex`.
 /// Everything returned aliases `arena`. `error.UnknownRepo` when the
 /// profile does not list it.
@@ -116,7 +100,7 @@ pub fn resolveProfileRepo(
     repo: []const u8,
 ) HelperError![]const bencode.KV {
     var key: [20]u8 = undefined;
-    decodeHex20(&key, root_hex) catch return error.BadUrl;
+    hex.decodeBytes20(&key, root_hex) catch return error.BadUrl;
     const merged = profile_mod.fetchProfile(node, arena, &key, 50) catch return error.Io;
     for (merged) |kv| {
         if (std.mem.eql(u8, kv.key, repo)) {
@@ -140,7 +124,7 @@ fn fetchSha(
 ) (HelperError || FsError)!void {
     if (sha_hex.len != hex_len) return error.BadUrl;
     var sha20: [20]u8 = undefined;
-    decodeHex20(&sha20, sha_hex) catch return error.BadUrl;
+    hex.decodeBytes(&sha20, sha_hex) catch return error.BadUrl;
 
     // Discovery: get_peers under the commit hash. The fetch path only
     // needs a peer, not full iterative convergence: stop on values.
