@@ -47,6 +47,7 @@ touch "$R/repos/interop-repo/.git/git-daemon-export-ok" "$R/repos/interop-repo/g
 
 # daemon with short re-announce (harmless) and printed ports
 GT_ROOT="$R/repos" GT_STATE_FILE="$R/seq" GT_IDENTITY_FILE="$R/seed" \
+    GT_PACK_CACHE="$R/packs" \
     "$GTZ_ROOT/zig-out/bin/gittorrentd" > "$R/d.log" 2>&1 &
 PIDS="$PIDS $!"
 i=0

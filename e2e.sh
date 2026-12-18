@@ -45,6 +45,7 @@ git -C "$ROOT/private" commit -qm "should never be announced"
 GT_ROOT="$ROOT" \
 GT_STATE_FILE="$ROOT/seqs.txt" \
 GT_IDENTITY_FILE="$ROOT/identity.seed" \
+GT_PACK_CACHE="$ROOT/packs" \
 "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
 

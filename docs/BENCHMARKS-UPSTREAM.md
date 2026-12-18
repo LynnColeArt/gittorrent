@@ -191,3 +191,16 @@ Reproduce: `sh tools/bench-vs-upstream.sh [runs-per-scenario]`. Raw TSV
 from the run of record lives under
 `~/projects/third-party-tools/bench-scratch/` (not committed; the
 tables above are the record).
+
+## Follow-up: disk-backed serving (M9 storage path, stage 1)
+
+The same week, the seeder's storage path moved to disk (PLAN.md M9):
+`git pack-objects` streams straight into the `GT_PACK_CACHE` file and
+pieces serve out of it by positional read. The seeder-side RSS claim in
+the tables above ("seeder rss grows by the served pack") no longer
+holds — serving a 256 MiB pack peaks the daemon at ~2.3 MB RSS
+(`tools/rss-probe.sh`; cold clone 11.3 s including the pack build, warm
+6.7 s, sha256-verified end to end). Bench-sized packs (<= 64 MiB) are
+unaffected in wall terms (fat clone 1.15 s build-inclusive, single
+run); the fetcher side still holds the whole pack in RAM and streaming
+download remains the stage-2 item.

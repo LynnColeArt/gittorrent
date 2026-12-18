@@ -138,7 +138,16 @@ fn fetchSha(
         defer conn.close();
         var pack: std.ArrayList(u8) = .empty;
         defer pack.deinit(alloc);
-        wire.requestPack(&conn, sha_hex[0..hex_len], &pack) catch continue;
+        wire.requestPack(&conn, sha_hex[0..hex_len], &pack) catch |e| {
+            // Remote-helper stderr is operator-visible (git passes it
+            // through); a masked failure here cost a debugging session.
+            var eb: [96]u8 = undefined;
+            const line = std.fmt.bufPrint(&eb, "gt-helper: peer {d}.{d}.{d}.{d}:{d} failed: {any}\n", .{
+                peer.addr.ip[0], peer.addr.ip[1], peer.addr.ip[2], peer.addr.ip[3], peer.addr.port, e,
+            }) catch "gt-helper: peer failed\n";
+            Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
+            continue;
+        };
         if (pack.items.len == 0) continue;
 
         // git sets GIT_DIR for helpers (including during `git clone`,

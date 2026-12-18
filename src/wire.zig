@@ -60,6 +60,12 @@ pub const Config = struct {
     /// Per-write deadline on peer-wire writes (each frame is bounded,
     /// and each flush waits for writability under this deadline).
     write_timeout_ms: u64 = 5_000,
+    /// Deadline for the first reply after an `ask`. The seeder builds
+    /// the pack before answering (disk-backed build: `git pack-objects`
+    /// streams multi-GB packs straight to the cache file), so the first
+    /// reply legitimately takes minutes for huge packs; every later
+    /// frame stays on `msg_timeout_ms`.
+    first_reply_timeout_ms: u64 = 120_000,
     /// Hard cap on one transferred packfile.
     max_pack_bytes: usize = 256 * 1024 * 1024,
     /// Client string advertised in the BEP 10 `v` field.
@@ -599,13 +605,17 @@ fn dictStr(v: bencode.Value, key: []const u8) ?[]const u8 {
 /// Metainfo-bearing handle for the M6 torrent path.
 pub const TorrentHandle = struct {
     infohash_hex: [hex_len]u8,
-    info_bencoded: []const u8,
-    bytes: []const u8,
 };
 
 pub const PackSource = struct {
     ctx: *anyopaque,
-    packFor: *const fn (ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?[]const u8,
+    /// Legacy v0.x direct pack stream (packfile in one buffer). Null =
+    /// torrent-only seeder. The built-in daemon is torrent-only since
+    /// its disk cache (stage 1 of the M9 storage path): a seeder that
+    /// streams pieces from disk has no pack buffer to hand back, and
+    /// answering `ask` with `sendTorrent` is wire-compatible with every
+    /// BEP 10 peer we actually interop with.
+    packFor: ?*const fn (ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?[]const u8 = null,
     /// When present and non-null for a sha, an `ask` is answered with
     /// `sendTorrent` and the packfile travels as a real torrent; the
     /// v0.x direct pack stream remains the fallback for peers that
@@ -650,9 +660,10 @@ pub fn serveConn(self: *Conn, source: PackSource) ConnError!void {
                     return;
                 }
             }
-            // The source owns the returned bytes; the wire layer only
-            // borrows them for the duration of this call.
-            const pack = source.packFor(source.ctx, sha_hex[0..hex_len]) orelse return; // unknown sha: drop (upstream ignores too)
+            // The direct pack path exists only where a seeder keeps
+            // pack bytes (tests, embedding callers); a torrent-only
+            // seeder never reaches it.
+            const pack = (if (source.packFor) |pf| pf(source.ctx, sha_hex[0..hex_len]) else null) orelse return; // unknown sha: drop (upstream ignores too)
             try streamPack(self, pack);
         }
         // Other `gittorrent` keys are ignored the way upstream does.
@@ -705,10 +716,15 @@ pub fn requestPackTorrent(
     try self.sendGittorrent(arena, try askPayload(arena, sha_hex));
 
     var out_ih: [id_len]u8 = undefined;
+    var replied = false;
     var done = false;
     while (!done) {
-        const frame = try self.readFrame(arena, self.cfg.msg_timeout_ms);
+        // The seeder answers sendTorrent only after building the pack
+        // (disk backed: possibly minutes for a huge pack) — the first
+        // reply carries the whole wait; later frames are quick.
+        const frame = try self.readFrame(arena, if (replied) self.cfg.msg_timeout_ms else self.cfg.first_reply_timeout_ms);
         const f = frame orelse continue; // keepalive
+        if (f.msg_id == ext_msg_id and f.payload.len > 0 and f.payload[0] == self.our_gittorrent_id) replied = true;
         if (f.msg_id != ext_msg_id) continue;
         if (f.payload.len == 0) continue;
         if (f.payload[0] != self.our_gittorrent_id) continue;
@@ -740,10 +756,14 @@ pub fn requestPack(
 
     var expected_bytes: ?usize = null;
     var expected_sha1_hex: ?[hex_len]u8 = null;
+    var replied = false;
     var done = false;
     while (!done) {
-        const frame = try self.readFrame(arena, self.cfg.msg_timeout_ms);
+        // Same first-reply window as requestPackTorrent: the seeder
+        // may build the pack before answering (disk-backed build).
+        const frame = try self.readFrame(arena, if (replied) self.cfg.msg_timeout_ms else self.cfg.first_reply_timeout_ms);
         const f = frame orelse continue; // keepalive
+        if (f.msg_id == ext_msg_id and f.payload.len > 0 and f.payload[0] == self.our_gittorrent_id) replied = true;
         if (f.msg_id != ext_msg_id) continue;
         if (f.payload.len == 0) continue;
         if (f.payload[0] != self.our_gittorrent_id) continue;
@@ -1052,11 +1072,17 @@ test "two nodes: a real git packfile crosses the peer wire" {
 
 pub const pack_piece_len: usize = 16 * 1024;
 
-/// Requests kept in flight while downloading a pack torrent. Covers
-/// the round-trip latency of one window per transfer step; sized so
-/// the local case stays snappy and a WAN case still keeps a link busy
-/// (16 pieces = 256 KiB outstanding).
+/// Requests kept in flight while downloading a pack torrent. Counts
+/// BLOCKS (fetchers request <= pack_block_len per BEP 3 request, the
+/// ordinary-client convention; whole-piece requests would need frames
+/// larger than the wire's 64 KiB cap once pieceLenFor grows pieces).
+/// 16 blocks x 16 KiB = the same 256 KiB outstanding the piece window
+/// ever promised, so loopback stays snappy and a WAN link stays busy.
 pub const pack_piece_window: usize = 16;
+
+/// Block size the fetcher requests within a piece (BEP 3 `begin/length`
+/// inside one piece), bounded so a piece frame always fits max_frame.
+pub const pack_block_len: usize = 16 * 1024;
 
 const PieceRequest = struct {
     index: usize,
@@ -1119,19 +1145,35 @@ fn appendBitfield(arena: std.mem.Allocator, out: *std.ArrayList(u8), n_pieces: u
 /// pieces for the pack whose bytes the caller supplies.
 pub const TorrentSource = struct {
     ctx: *anyopaque,
-    /// Returns the pack bytes and its metainfo for the dialed infohash;
+    /// Returns a pack reader + its metainfo for the dialed infohash;
     /// null when this daemon does not hold it.
     packForInfohash: *const fn (ctx: *anyopaque, infohash: *const [id_len]u8) ?TorrentPack,
 };
 
+pub const ReadAtError = error{Io};
+
+/// Read handle for one pack torrent serve. The pack LIVES ON DISK (the
+/// M9 storage path): requests resolve through `readAt`, a positional
+/// read independent per call — pread semantics, no shared cursor — so
+/// a seeder's memory is one piece buffer per connection, whatever the
+/// payload size. `src` must out-own the daemon's cache: the open file
+/// and the metainfo copy handed over here survive cache eviction (an
+/// unlinked file stays readable through an open descriptor), so a
+/// serve never aliases state the cache may free.
 pub const TorrentPack = struct {
-    /// The packfile content.
-    bytes: []const u8,
-    /// Metainfo for it (name should be stable per pack).
+    /// Metainfo for the pack (stable per pack; also the BEP 9 blob).
     info_bencoded: []const u8,
+    /// Total packfile length; must agree with the metainfo.
+    total_len: usize,
     /// Publisher identity for the extended handshake's x_gittorrent
     /// field (40 hex user key); null = anonymous serve.
     publisher_hex: ?[40]u8 = null,
+    /// Source object backing reads (owned file handle or memory).
+    src: *anyopaque,
+    /// Reads exactly `buf.len` bytes at `offset` from the pack stream.
+    readAt: *const fn (src: *anyopaque, buf: []u8, offset: usize) ReadAtError!void,
+    /// Releases `src` (close fd, free memory); null for borrowed src.
+    deinit: ?*const fn (src: *anyopaque) void = null,
 };
 
 /// Torrent-mode serve loop: requestMeta -> torrentMeta; BEP 3 piece
@@ -1141,6 +1183,7 @@ pub fn serveTorrentConn(
     source: TorrentSource,
 ) ConnError!void {
     const pack = source.packForInfohash(source.ctx, &self.rendezvous_infohash) orelse return;
+    defer if (pack.deinit) |df| df(pack.src);
 
     var arena_state = std.heap.ArenaAllocator.init(self.alloc);
     defer arena_state.deinit();
@@ -1157,13 +1200,19 @@ pub fn serveTorrentConn(
         if (len_field != .int or plen_field != .int) return error.ProtocolMalformed;
         const piece_len: usize = @intCast(plen_field.int);
         const total_len: usize = @intCast(len_field.int);
-        if (piece_len == 0 or total_len != pack.bytes.len) return error.ProtocolMalformed;
+        if (piece_len == 0 or total_len != pack.total_len) return error.ProtocolMalformed;
         break :blk .{
             .piece_len = piece_len,
             .total_len = total_len,
             .n_pieces = (total_len + piece_len - 1) / piece_len,
         };
     };
+
+    // One piece-sized buffer per connection, whatever the transport
+    // does; every request read lands in it. This is the seeder's
+    // entire pack-related memory cost.
+    const piece_buf = try self.alloc.alloc(u8, grid.piece_len);
+    defer self.alloc.free(piece_buf);
 
     // Keep the connection simple: one unchoke after the handshake (we
     // are never choked ourselves; send unchoke proactively), plus a
@@ -1287,6 +1336,10 @@ pub fn serveTorrentConn(
                 const start = req.index * grid.piece_len + req.begin;
                 const end = start + req.length;
                 if (end > grid.total_len) return;
+                // Positional read: no cursor, no offsets to keep in
+                // step across pipelined requests — each request names
+                // exactly the bytes it wants.
+                pack.readAt(pack.src, piece_buf[0..req.length], start) catch return error.Io;
                 var arena_state2 = std.heap.ArenaAllocator.init(self.alloc);
                 defer arena_state2.deinit();
                 var out: std.ArrayList(u8) = .empty;
@@ -1294,7 +1347,7 @@ pub fn serveTorrentConn(
                 try appendPieceBlock(arena_state2.allocator(), &out, .{
                     .index = req.index,
                     .begin = req.begin,
-                    .data = pack.bytes[start..end],
+                    .data = piece_buf[0..req.length],
                 });
                 try self.writeAll(out.items);
             },
@@ -1381,40 +1434,52 @@ pub fn torrentDownload(
     const result = try alloc.alloc(u8, total_len);
     errdefer alloc.free(result);
 
-    // Pipelined retrieval: keep a sliding window of requests in flight
-    // instead of one request/response round trip at a time. After
-    // TCP_NODELAY this window is what stands between the fetch wall and
-    // bandwidth on any real network. The seeder answers frames in
-    // order, but matching by piece index keeps that an implementation
-    // detail, not a protocol promise.
+    // Pipelined retrieval. Requests are BLOCKS within pieces (<= 16 KiB
+    // each, the ordinary BT client convention — a whole-piece request
+    // would blow the 64 KiB frame cap as soon as pieceLenFor grows the
+    // pieces past it). The seeder answers frames in order, so the first
+    // completion of a piece is its last block; matching by (index,
+    // begin) keeps that an implementation detail, not a promise.
     const done = try alloc.alloc(bool, n_pieces);
     defer alloc.free(done);
     @memset(done, false);
     var remaining = n_pieces;
-    var requested: usize = 0;
+
+    // Request cursor: every block of the torrent, in order.
+    var next_piece: usize = 0;
+    var next_begin: usize = 0;
+    var blocks_sent: usize = 0;
+    var blocks_received: usize = 0;
 
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
     defer frame_arena.deinit();
 
     while (remaining > 0) {
-        // Refill the window: outstanding pieces are what has been
-        // requested and not yet verified.
-        const outstanding = requested - (n_pieces - remaining);
-        if (outstanding < pack_piece_window and requested < n_pieces) {
-            const send_count = @min(pack_piece_window - outstanding, n_pieces - requested);
+        // Refill the window with block requests while budget remains
+        // and unrequested blocks exist.
+        if (blocks_sent - blocks_received < pack_piece_window and next_piece < n_pieces) {
             _ = frame_arena.reset(.retain_capacity);
             const ra = frame_arena.allocator();
             var batch: std.ArrayList(u8) = .empty;
             defer batch.deinit(ra);
-            var k: usize = 0;
-            while (k < send_count) : (k += 1) {
-                const idx = requested + k;
-                const r0 = idx * piece_len;
+            var budget = pack_piece_window - (blocks_sent - blocks_received);
+            while (budget > 0 and next_piece < n_pieces) : (blocks_sent += 1) {
+                const r0 = next_piece * piece_len;
                 const r1 = @min(r0 + piece_len, total_len);
-                try appendPieceRequest(ra, &batch, .{ .index = idx, .begin = 0, .length = r1 - r0 });
+                const take = @min(pack_block_len, r1 - (r0 + next_begin));
+                try appendPieceRequest(ra, &batch, .{
+                    .index = next_piece,
+                    .begin = next_begin,
+                    .length = take,
+                });
+                budget -= 1;
+                next_begin += take;
+                if (r0 + next_begin >= r1) {
+                    next_piece += 1;
+                    next_begin = 0;
+                }
             }
             try conn.writeAll(batch.items);
-            requested += send_count;
         }
 
         _ = frame_arena.reset(.retain_capacity);
@@ -1431,10 +1496,11 @@ pub fn torrentDownload(
                 if (p_idx >= n_pieces or done[p_idx]) continue;
                 const r0 = p_idx * piece_len;
                 const r1 = @min(r0 + piece_len, total_len);
-                if (p_begin % piece_len != 0 or p_begin + chunk.len > r1 - r0) {
+                if (p_begin % pack_block_len != 0 or p_begin + chunk.len > r1 - r0) {
                     return error.ProtocolMalformed;
                 }
                 @memcpy(result[r0 + p_begin .. r0 + p_begin + chunk.len], chunk);
+                blocks_received += 1;
                 if (r0 + p_begin + chunk.len != r1) continue; // piece not complete yet
                 var h: [20]u8 = undefined;
                 std.crypto.hash.Sha1.hash(result[r0..r1], &h, .{});
@@ -1458,9 +1524,19 @@ pub fn torrentDownload(
 // suite used -- masked the bug).
 // ---------------------------------------------------------------------------
 
+/// Test sources for serveTorrentConn. The memory variant borrows a
+/// fixture buffer; the file variant preads from a real temp file, the
+/// exact path the daemon takes.
+
 const TorrentTestSrc = struct {
     bytes: []const u8,
     info_bencoded: []const u8,
+
+    fn readAt(src: *anyopaque, buf: []u8, offset: usize) ReadAtError!void {
+        const self: *TorrentTestSrc = @ptrCast(@alignCast(src));
+        if (offset + buf.len > self.bytes.len) return error.Io;
+        @memcpy(buf, self.bytes[offset..][0..buf.len]);
+    }
 };
 
 fn torrentTestPackFor(ctx: *anyopaque, infohash: *const [id_len]u8) ?TorrentPack {
@@ -1468,7 +1544,40 @@ fn torrentTestPackFor(ctx: *anyopaque, infohash: *const [id_len]u8) ?TorrentPack
     var want: [id_len]u8 = undefined;
     std.crypto.hash.Sha1.hash(self.info_bencoded, &want, .{});
     if (!std.mem.eql(u8, infohash, &want)) return null;
-    return .{ .bytes = self.bytes, .info_bencoded = self.info_bencoded };
+    return .{
+        .info_bencoded = self.info_bencoded,
+        .total_len = self.bytes.len,
+        .src = self,
+        .readAt = TorrentTestSrc.readAt,
+    };
+}
+
+/// File-backed source mirroring the daemon's PackFileSrc: positional
+/// reads straight from the descriptor.
+const TorrentFileSrc = struct {
+    io: Io,
+    file: Io.File,
+    total_len: usize,
+    info_bencoded: []const u8,
+
+    fn readAt(src: *anyopaque, buf: []u8, offset: usize) ReadAtError!void {
+        const self: *TorrentFileSrc = @ptrCast(@alignCast(src));
+        const got = self.file.readPositionalAll(self.io, buf, offset) catch return error.Io;
+        if (got != buf.len) return error.Io;
+    }
+};
+
+fn torrentFilePackFor(ctx: *anyopaque, infohash: *const [id_len]u8) ?TorrentPack {
+    const self: *TorrentFileSrc = @ptrCast(@alignCast(ctx));
+    var want: [id_len]u8 = undefined;
+    std.crypto.hash.Sha1.hash(self.info_bencoded, &want, .{});
+    if (!std.mem.eql(u8, infohash, &want)) return null;
+    return .{
+        .info_bencoded = self.info_bencoded,
+        .total_len = self.total_len,
+        .src = self,
+        .readAt = TorrentFileSrc.readAt,
+    };
 }
 
 fn acceptServeTorrent(
@@ -1487,6 +1596,27 @@ fn acceptServeTorrent(
     };
     defer conn.close();
     serveTorrentConn(&conn, .{ .ctx = src, .packForInfohash = torrentTestPackFor }) catch |e| {
+        result.* = e;
+    };
+}
+
+/// Serves one connection from the file-backed test source.
+fn acceptServeTorrentFile(
+    io: Io,
+    alloc: std.mem.Allocator,
+    server: *net.Server,
+    infohash: [id_len]u8,
+    src: *TorrentFileSrc,
+    result: *?ConnError,
+) void {
+    const stream = server.accept(io) catch return;
+    var conn = Conn.acceptInto(alloc, io, .{ .msg_timeout_ms = 5_000 }, stream, infohash) catch |e| {
+        result.* = e;
+        stream.close(io);
+        return;
+    };
+    defer conn.close();
+    serveTorrentConn(&conn, .{ .ctx = src, .packForInfohash = torrentFilePackFor }) catch |e| {
         result.* = e;
     };
 }
@@ -1544,6 +1674,69 @@ test "pack torrent: every requested piece is served from its own index" {
 
     var serve_result: ?ConnError = null;
     const server_thread = try std.Thread.spawn(.{}, acceptServeTorrent, .{ io, alloc, &server, pack_ih, &src, &serve_result });
+
+    const received = torrentDownload(alloc, io, .{ .ip = .{ 127, 0, 0, 1 }, .port = port }, &pack_ih, 5_000) catch |e| {
+        server_thread.join();
+        return e;
+    };
+    defer alloc.free(received);
+    server_thread.join();
+    if (serve_result) |e| {
+        if (e != error.Closed) return e;
+    }
+
+    try testing.expectEqualSlices(u8, pack, received);
+}
+
+// The disk-backed serving path: a seeder whose pack lives in a real
+// file must serve every piece correctly through positional reads —
+// the exact read shape the daemon uses after the M9 storage change.
+test "pack torrent: serving preads straight from the pack file" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    // Same fixture discipline as the piece-index regression test above:
+    // unique per-byte content so any wrong offset fails sha1 checks.
+    const n_bytes = pack_piece_len * 3 + 1;
+    const pack = try alloc.alloc(u8, n_bytes);
+    defer alloc.free(pack);
+    for (pack, 0..) |*b, off| {
+        const piece = off / pack_piece_len;
+        const pos = off % pack_piece_len;
+        b.* = @intCast((piece * 131 + pos * 29 + 7) % 256);
+    }
+
+    var meta = try metainfo.build(alloc, "file-serve.pack", pack, pack_piece_len);
+    defer meta.free(alloc);
+    try testing.expect(meta.pieceCount() >= 2);
+
+    const dir_name = "tmp-wire-filesrc";
+    const fs = Io.Dir.cwd();
+    try fs.createDirPath(io, dir_name);
+    defer fs.deleteTree(io, dir_name) catch {};
+    const path = try std.fmt.allocPrint(alloc, "{s}/gt-{s}.pack", .{ dir_name, "sha" });
+    defer alloc.free(path);
+    {
+        const f = try fs.createFile(io, path, .{ .truncate = true });
+        defer f.close(io);
+        try Io.File.writeStreamingAll(f, io, pack);
+    }
+    const pack_file = try fs.openFile(io, path, .{ .mode = .read_only });
+    defer pack_file.close(io);
+
+    var fsrc = TorrentFileSrc{ .io = io, .file = pack_file, .total_len = n_bytes, .info_bencoded = meta.info_bencoded };
+    const pack_ih = meta.infohash;
+
+    var addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var server = try net.IpAddress.listen(&addr, io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port: u16 = switch (server.socket.address) {
+        .ip4 => |ip4| ip4.port,
+        .ip6 => return error.AddressFamilyUnsupported,
+    };
+
+    var serve_result: ?ConnError = null;
+    const server_thread = try std.Thread.spawn(.{}, acceptServeTorrentFile, .{ io, alloc, &server, pack_ih, &fsrc, &serve_result });
 
     const received = torrentDownload(alloc, io, .{ .ip = .{ 127, 0, 0, 1 }, .port = port }, &pack_ih, 5_000) catch |e| {
         server_thread.join();

@@ -4,6 +4,9 @@
 //!   GT_ROOT          where to scan for exported repos (default ".")
 //!   GT_STATE_FILE    sequence numbers file (default ".gt-seqs.txt")
 //!   GT_IDENTITY_FILE 32-byte master seed (created if missing)
+//!   GT_PACK_CACHE    pack cache directory (default ".gt-packs"); serves
+//!                    packs from disk via pread — seeder RSS is flat
+//!                    whatever the payload
 //!   GT_BOOTSTRAP     optional "ip:port,..." DHT bootstrap nodes
 //!   GT_DHT_PORT      UDP listen port (default: ephemeral)
 //!   GT_PEER_PORT     TCP peer-wire port (default: ephemeral)
@@ -27,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
     var opt_root: []const u8 = ".";
     var opt_state: []const u8 = ".gt-seqs.txt";
     var opt_identity: []const u8 = ".gt-identity";
+    var opt_pack_cache: []const u8 = ".gt-packs";
     var opt_dht_port: u16 = 0;
     var opt_peer_port: u16 = 0;
     var opt_bootstrap: []const u8 = "";
@@ -35,6 +39,7 @@ pub fn main(init: std.process.Init) !void {
     if (map.get("GT_ROOT")) |v| opt_root = v;
     if (map.get("GT_STATE_FILE")) |v| opt_state = v;
     if (map.get("GT_IDENTITY_FILE")) |v| opt_identity = v;
+    if (map.get("GT_PACK_CACHE")) |v| opt_pack_cache = v;
     if (map.get("GT_BOOTSTRAP")) |v| opt_bootstrap = v;
     if (map.get("GT_REANNOUNCE_MS")) |v| opt_reannounce_ms = std.fmt.parseInt(u64, v, 10) catch 900_000;
     if (map.get("GT_DHT_PORT")) |v| opt_dht_port = std.fmt.parseInt(u16, v, 10) catch 0;
@@ -73,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
         .bootstrap = bootstrap,
         .identity = identity,
         .seq_store = seq_store,
+        .pack_cache_dir = opt_pack_cache,
     });
     try d.dht.start();
     if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);

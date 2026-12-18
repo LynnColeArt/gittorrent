@@ -8,8 +8,12 @@
 //!      with the peer-wire TCP port; build the user profile.
 //!   3. Publish the sharded signed profile (BEP 44) and keep the items
 //!      in our own store so late joiners can resolve them.
-//!   4. Serve peer-wire connections: an `ask` for an announced sha is
-//!      answered with a packfile `git pack-objects --stdout` produces.
+//!   4. Serve peer-wire connections. An `ask` for an announced sha is
+//!      answered with `sendTorrent`; pieces serve from the pack cache
+//!      on DISK via positional reads (the M9 storage path): the pack
+//!      is built by `git pack-objects` straight into
+//!      `<pack_cache_dir>/gt-<sha>.pack` and never occupies memory, so
+//!      seeder RSS is independent of pack size.
 //!
 //! Only repos carrying the export marker are ever announced. Announcing
 //! a commit hash discloses possession, so the marker is the entire
@@ -34,6 +38,10 @@ pub const Options = struct {
     bootstrap: []const dht_mod.Addr = &.{},
     identity: *const bep44.Identity,
     seq_store: *profile_mod.SeqStore,
+    /// Directory for the regenerable pack cache (created if missing;
+    /// files `gt-<sha40>.pack`). Default sits next to the sequence
+    /// store, in the daemon's working directory.
+    pack_cache_dir: []const u8 = ".gt-packs",
 };
 
 pub const Repo = struct {
@@ -48,7 +56,8 @@ pub const Daemon = struct {
     server: net.Server,
     /// Announced HEAD shas (40 hex chars) -> repo dir, both owned.
     announced: std.AutoHashMapUnmanaged([40]u8, []u8) = .empty,
-    /// Simple FIFO pack cache; single-threaded accept loop owns it.
+    /// Disk-backed pack cache; single-threaded accept loop owns it
+    /// (the re-announce thread only reads under the mutex).
     cache: std.ArrayList(CacheEntry) = .empty,
     /// Shas that came from tag refs: their cached packs are pinned
     /// (not FIFO-evicted) so release magnets keep finding a seeder.
@@ -69,8 +78,12 @@ pub const Daemon = struct {
         var dht_node = try dht_mod.Dht.init(alloc, io, bind, .{});
         errdefer dht_node.deinit();
         const peer_addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(opts.peer_port) };
-        const server = try net.IpAddress.listen(&peer_addr, io, .{ .reuse_address = true });
+        var server = try net.IpAddress.listen(&peer_addr, io, .{ .reuse_address = true });
         errdefer server.deinit(io);
+        // The pack cache is a cache, but it is expected to exist while
+        // we run; a failing directory create is an operator-visible
+        // startup problem, not a per-request error.
+        try Dir.cwd().createDirPath(io, opts.pack_cache_dir);
         return .{
             .alloc = alloc,
             .io = io,
@@ -85,17 +98,51 @@ pub const Daemon = struct {
         var it = self.announced.iterator();
         while (it.next()) |e| self.alloc.free(e.value_ptr.*);
         self.announced.deinit(self.alloc);
-        for (self.cache.items) |entry| self.alloc.free(entry.pack);
+        for (self.cache.items) |entry| {
+            // The cache is regenerable: unlink what we created so a
+            // stopped daemon leaves no stale pack files behind.
+            Dir.cwd().deleteFile(self.io, entry.path) catch {};
+            self.alloc.free(entry.path);
+            if (entry.meta) |*m| m.free(self.alloc);
+        }
         self.cache.deinit(self.alloc);
         self.tag_shas.deinit(self.alloc);
         self.dht.deinit();
     }
 };
-/// In-memory pack cache entry (with the M6 metainfo once built).
+
+/// Disk pack-cache entry: the packfile lives in `path`, `total_len`
+/// bytes of it; the metainfo (piece hashes etc.) is the only sizable
+/// RAM cost and is bounded by pieceLenFor (~81 KiB worst case).
 const CacheEntry = struct {
     sha_hex: [40]u8,
-    pack: []u8,
+    path: []u8,
+    total_len: usize,
     meta: ?metainfo_mod.Metainfo = null,
+};
+
+/// The file-backed serve handle (one per active serve): owns the open
+/// descriptor and a private metainfo copy, so cache eviction (which
+/// unlinks and frees) cannot invalidate a serve in progress — unlinked
+/// files stay readable through an open descriptor on POSIX.
+const PackFileSrc = struct {
+    alloc: std.mem.Allocator,
+    io: Io,
+    file: Io.File,
+    info_bencoded: []u8,
+
+    fn readAt(src_any: *anyopaque, buf: []u8, offset: usize) wire.ReadAtError!void {
+        const self: *PackFileSrc = @ptrCast(@alignCast(src_any));
+        const got = self.file.readPositionalAll(self.io, buf, offset) catch return error.Io;
+        if (got != buf.len) return error.Io;
+    }
+
+    fn deinit(src_any: *anyopaque) void {
+        const self: *PackFileSrc = @ptrCast(@alignCast(src_any));
+        self.file.close(self.io);
+        self.alloc.free(self.info_bencoded);
+        self.alloc.destroy(self);
+    }
 };
 
 pub const DaemonError = wire.ConnError || packdriver.DriverError || profile_mod.Error || error{ OutOfMemory, Io };
@@ -282,29 +329,53 @@ pub fn run(d: *Daemon, bootstraps: []const dht_mod.Addr) !void {
     serveLoop(d);
 }
 
-/// The wire PackSource: looks in the cache, falls back to
-/// `git pack-objects --stdout --revs`, then caches (FIFO, bounded).
-/// Callers hold d.mu.
-fn packSourceFor(ctx: *anyopaque, sha_hex: *const [40]u8) ?[]const u8 {
-    const d: *Daemon = @ptrCast(@alignCast(ctx));
-    _ = ensureCachedPack(d, sha_hex);
-    for (d.cache.items) |entry| {
-        if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) return entry.pack;
-    }
-    return null;
-}
-
-/// LRU-ish: builds the pack for `sha_hex` and its metainfo, caches.
-/// Callers hold d.mu.
+/// LRU-ish: returns the disk-cache entry for `sha_hex`, building the
+/// pack into the cache and its metainfo when absent. Callers hold d.mu.
 fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
     for (d.cache.items) |*entry| {
         if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) return entry;
     }
     const dir = d.announced.get(sha_hex.*) orelse return null;
-    const pack = packdriver.packFor(d.alloc, d.io, dir, sha_hex) catch return null;
+    return buildPackEntry(d, dir, sha_hex) catch null;
+}
+
+const BuildError = error{
+    BuildFailed,
+    MetaUnavailable,
+    OutOfMemory,
+};
+
+/// Builds the pack for `sha_hex` into the disk cache and installs the
+/// entry. The pack bytes never enter memory: pack-objects streams into
+/// the cache file, and metainfo hashing reads it back one piece at a
+/// time. Any failure removes the partial file (a rebuilt pack is
+/// always generated fresh; a cache file is never trusted from an
+/// earlier attempt).
+fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) BuildError!*CacheEntry {
+    const fs = Dir.cwd();
+    const path = std.fmt.allocPrint(d.alloc, "{s}/gt-{s}.pack", .{ d.opts.pack_cache_dir, sha_hex }) catch return error.OutOfMemory;
+    errdefer {
+        fs.deleteFile(d.io, path) catch {};
+        d.alloc.free(path);
+    }
+
+    // git streams the complete pack straight into the file.
+    {
+        const f = fs.createFile(d.io, path, .{ .truncate = true }) catch return error.BuildFailed;
+        defer f.close(d.io);
+        packdriver.packToFile(d.io, repo_dir, sha_hex, f) catch return error.BuildFailed;
+    }
+    const total_len = totalLenOf(d, path);
+    if (total_len == 0) return error.BuildFailed;
+
     var name_buf: [64]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "gt-{s}.pack", .{sha_hex[0..12]}) catch "pack";
-    const meta = metainfo_mod.build(d.alloc, name, pack, metainfo_mod.default_piece_len) catch null;
+    const meta: metainfo_mod.Metainfo = blk: {
+        const f = fs.openFile(d.io, path, .{ .mode = .read_only }) catch return error.BuildFailed;
+        defer f.close(d.io);
+        break :blk metainfo_mod.buildFromFile(d.alloc, d.io, name, f, total_len, metainfo_mod.pieceLenFor(total_len)) catch return error.MetaUnavailable;
+    };
+
     if (d.cache.items.len >= 8) {
         // Evict the oldest unpinned entry. Pinned (tag-seeded) packs
         // stay; the pinned set is bounded by the repo's tag count.
@@ -317,34 +388,87 @@ fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) ?*CacheEntry {
         }
         if (victim) |vi| {
             var oldest = d.cache.orderedRemove(vi);
-            d.alloc.free(oldest.pack);
+            // Unlink, not just free: the disk file is the storage.
+            // An active serve keeps its open descriptor readable.
+            fs.deleteFile(d.io, oldest.path) catch {};
+            d.alloc.free(oldest.path);
             if (oldest.meta) |*m| m.free(d.alloc);
         }
         // All slots pinned: keep appending anyway. The cache then
         // holds every tag pack plus the FIFO tail; documented.
     }
-    d.cache.append(d.alloc, .{ .sha_hex = sha_hex.*, .pack = pack }) catch return null;
+
+    d.cache.append(d.alloc, .{
+        .sha_hex = sha_hex.*,
+        .path = path,
+        .total_len = total_len,
+        .meta = meta,
+    }) catch return error.OutOfMemory;
     const new_entry = &d.cache.items[d.cache.items.len - 1];
-    new_entry.meta = meta;
+
     // The pack torrent is a real torrent: announce it so plain DHT
     // consumers (magnet clones, eventually third-party clients) can
     // find the seeder by its infohash.
-    if (meta) |*m| {
-        const own_peer = ownPeerPortOf(d);
-        _ = d.dht.announcePeer(m.infohash, own_peer) catch 0;
-    }
+    const own_peer = ownPeerPortOf(d);
+    _ = d.dht.announcePeer(meta.infohash, own_peer) catch 0;
     return new_entry;
 }
 
+fn totalLenOf(d: *Daemon, path: []const u8) usize {
+    const st = Dir.cwd().statFile(d.io, path, .{}) catch return 0;
+    return @intCast(st.size);
+}
+
+/// Cheap pre-handshake lookup (BEP 9 metadata_size, publisher): no
+/// file open, no serve handle.
+pub fn torrentMetaFor(d: *Daemon, infohash: *const [20]u8) ?struct { info_len: usize, publisher_hex: ?[40]u8 } {
+    d.mu.lockUncancelable(d.io);
+    defer d.mu.unlock(d.io);
+    for (d.cache.items) |*entry| {
+        const m = entry.meta orelse continue;
+        if (std.mem.eql(u8, &m.infohash, infohash)) {
+            return .{ .info_len = m.info_bencoded.len, .publisher_hex = d.root_key_hex };
+        }
+    }
+    return null;
+}
+
 /// The M6 torrent source: matches a pack-torrent connection's
-/// rendezvous infohash against the cached metainfo entries.
+/// rendezvous infohash against the cached metainfo entries, then
+/// opens the pack file for positional serving. The returned handle
+/// owns its open descriptor and a private metainfo copy, so cache
+/// eviction (unlink + free) cannot invalidate a serve in progress —
+/// unlinked files stay readable through an open descriptor on POSIX.
 pub fn torrentPackFor(d: *Daemon, infohash: *const [20]u8) ?wire.TorrentPack {
     d.mu.lockUncancelable(d.io);
     defer d.mu.unlock(d.io);
     for (d.cache.items) |*entry| {
         const m = entry.meta orelse continue;
         if (std.mem.eql(u8, &m.infohash, infohash)) {
-            return .{ .bytes = entry.pack, .info_bencoded = m.info_bencoded, .publisher_hex = d.root_key_hex };
+            const file = Dir.cwd().openFile(d.io, entry.path, .{ .mode = .read_only }) catch return null;
+            const info_copy = d.alloc.dupe(u8, m.info_bencoded) catch {
+                file.close(d.io);
+                return null;
+            };
+            const src = d.alloc.create(PackFileSrc) catch {
+                d.alloc.free(info_copy);
+                file.close(d.io);
+                return null;
+            };
+            src.* = .{
+                .alloc = d.alloc,
+                .io = d.io,
+                .file = file,
+                .info_bencoded = info_copy,
+            };
+            return .{
+                .info_bencoded = info_copy,
+                .total_len = entry.total_len,
+                .publisher_hex = d.root_key_hex,
+                .src = src,
+                .readAt = PackFileSrc.readAt,
+                .deinit = PackFileSrc.deinit,
+            };
         }
     }
     return null;
@@ -355,7 +479,8 @@ fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.Torr
     return torrentPackFor(d, infohash);
 }
 
-/// sendTorrent for `sha_hex`: builds/caches the pack + metainfo.
+/// sendTorrent for `sha_hex`: builds/caches the pack + metainfo
+/// (disk-backed), answers with the pack torrent's infohash.
 fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
     d.mu.lockUncancelable(d.io);
@@ -364,7 +489,7 @@ fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
     const m = entry_ptr.meta orelse return null;
     var ih_hex: [40]u8 = undefined;
     hex.encodeBytes20(&ih_hex, &m.infohash);
-    return .{ .infohash_hex = ih_hex, .info_bencoded = m.info_bencoded, .bytes = entry_ptr.pack };
+    return .{ .infohash_hex = ih_hex };
 }
 
 /// Periodic maintenance: rescan (so tags/branches created after
@@ -431,16 +556,19 @@ pub fn serveLoop(d: *Daemon) void {
             stream.close(d.io);
             continue;
         };
-        const tp = torrentPackFor(d, &conn.rendezvous_infohash);
-        if (tp != null) {
-            conn.metadata_size = tp.?.info_bencoded.len;
-            conn.publisher_hex = tp.?.publisher_hex;
+        // Cache membership is stable for this iteration (both cache
+        // reads and writes happen on this thread; the re-announce
+        // thread only walks under the mutex).
+        const served = torrentMetaFor(d, &conn.rendezvous_infohash);
+        if (served) |ti| {
+            conn.metadata_size = ti.info_len;
+            conn.publisher_hex = ti.publisher_hex;
         }
         conn.exchangeExtensions() catch {
             conn.close();
             continue;
         };
-        if (tp != null) {
+        if (served != null) {
             wire.serveTorrentConn(&conn, .{ .ctx = d, .packForInfohash = torrentSourceForInfohash }) catch {};
         } else {
             serveConnIgnoring(&conn, d);
@@ -449,10 +577,13 @@ pub fn serveLoop(d: *Daemon) void {
     }
 }
 
+/// The daemon is a torrent-only seeder: `ask` is answered with
+/// `sendTorrent` (the disk cache holds no pack buffer to stream
+/// directly), which is wire-compatible with every peer we interop
+/// with. A plain-BEP-10 client that never asks receives nothing.
 fn serveConnIgnoring(conn: *wire.Conn, d: *Daemon) void {
     _ = wire.serveConn(conn, .{
         .ctx = d,
-        .packFor = packSourceFor,
         .torrentFor = torrentForSha,
     }) catch {};
 }

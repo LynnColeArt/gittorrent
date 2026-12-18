@@ -135,10 +135,12 @@ the architecture:
   resolving through the publisher profile exactly as repos do.
 - The honest engineering bill, before any of that is real:
   - disk-backed piece serving (`pread` from the seeded file; a
-    seeder's RSS must not equal the artifact size — today the piece
-    engine holds every pack in memory),
+    seeder's RSS must not equal the artifact size) — **landed**
+    (PLAN.md M9 stage 1): packs build straight into the `GT_PACK_CACHE`
+    disk cache and pieces serve from it by positional read; seeder RSS
+    stays ~2 MB at a 256 MiB payload (`tools/rss-probe.sh`),
   - disk-backed download with a piece bitmap and streaming write
-    (`magnet-clone` assembles whole packs in memory today),
+    (still open: `magnet-clone` assembles whole packs in memory),
   - multi-file / opaque-blob metainfo (single-file today, and
     `magnet-clone` assumes git pack semantics on arrival).
 
@@ -153,6 +155,7 @@ transfer already speak about arbitrary content.
   webtorrent), full bitfield, periodic rescan + re-announce thread
   (`GT_REANNOUNCE_MS`, default 15 min) so tags made after startup are
   announced and swarms survive DHT decay, peer-port banner.
-- **Open**: multi-file metainfo + disk-backed transfer path (shared
-  with M9), magnet announce-side tracker interop if we ever run one,
+- **Open**: fetcher-side streaming download (PLAN.md M9 stage 2,
+  shared with the AI-weights bill above), multi-file metainfo,
+  magnet announce-side tracker interop if we ever run one,
   worktree-side publish UX (resolving the local daemon directly).
