@@ -51,15 +51,28 @@ transport protocol.
 
 ## Feasibility verdict: YES — in three tiers
 
-**T0 — drop-in fetch (hours, mostly config).** Put
+**T0 — drop-in fetch (LANDED 2026-12-18, e2e section 9).** Put
 `git-remote-gittorrent` on PATH; add a `gittorrent://` remote to a
 Hubnot clone. `hn <anything>` that fetches/filters refs already works
-through git. Caveat: profile-mode URLs (`gittorrent://<key>/<repo>`)
-currently advertise only HEAD/`heads/*` in the M5 profile; the daemon
-must include `refs/hn/*` in the advertised profile entry (small
-addition to `daemon.zig` scan + `profile.zig` schema, backward
-compatible through the shard chain). The `.git` passthrough branch of
-the helper lists every ref already.
+through git. The caveat below — profile-mode URLs advertising only
+heads — turned out unnecessary: the M5 daemon scan (`85a8657`)
+publishes every `ls-remote` ref (HEAD, heads, tags, and any
+`refs/hn/*` namespace), the profile map is refname-keyed, and the
+helper's profile-mode `list` returns the entry unfiltered. What T0
+actually needed was proof plus one real bug: the helper acked each
+`fetch` line instead of answering once per batch, so git ran its
+post-batch connectivity check mid-batch and a two-chain
+`git fetch --atomic gittorrent://… +refs/hn/*:refs/hn/*` failed
+("bad object … did not send all necessary objects") though every
+object had arrived. e2e now covers Hubnot-shaped chains end to end:
+an orphan actor chain head, a proposal head parented on it (ref
+shapes from hubnot's documented fixtures), profile-mode `ls-remote`
+listing both next to the code refs, the `--atomic` fetch landing both
+heads with parentage intact, and a refused, explained push. Not yet
+exercised against a repository produced by real Hubnot tooling (none
+exists on this machine); the transport is refname-agnostic, so the
+ride is identical, but the real-repo run stays open as an honest
+checkmark.
 
 **T1 — peer-seeded collaboration facts (a real project, 1–2
 milestones).** Each Hubnot actor's device runs `gittorrentd` rooted at
@@ -90,11 +103,10 @@ implemented a write side; Hubnot's `sync` is bidirectional. Options:
   transport seam. hubnot-zig is actually the easier consumer: same
   Zig version, and the core could be linked as a module (or run as
   the daemon binary next to `hn-zig`).
-- Our helper currently handles fetch only; `git clone` and `fetch`
-  work, `push` is rejected (documented). Any Hubnot flow that pushes
-  to a `gittorrent://` remote fails loudly, silently — make the
-  helper print an explicit refusal (`helper.zig` "not implemented yet"
-  path exists).
+- The helper is fetch-only: `git clone` and `fetch` work, and push
+  fails explicitly — git itself refuses when the helper advertises no
+  push capability, and the helper prints an explanation for any push
+  line that still reaches it (e2e asserts the failure is explained).
 - The e2e privacy property (export-ok gating) must carry over: a
   Hubnot device seeding collaboration facts opts in explicitly.
 - Scale: Hubnot's acceptance suites run at production-repo scale; our
@@ -103,8 +115,9 @@ implemented a write side; Hubnot's `sync` is bidirectional. Options:
 
 ## Recommendation
 
-Proceed T0 → T1. T0 costs an afternoon (profile includes `refs/hn/*`;
-run the interop check against a real hubnot clone). T1 is the
-strategically interesting one: actor-keyed DHT discovery for
-collaboration facts. Defer T2 until the pull-based model shows its
-limits in practice.
+T0 landed (2026-12-18; e2e section 9 and the tier note above). Next
+is T1, the strategically interesting one: actor-keyed DHT discovery
+for collaboration facts. The run against real Hubnot tooling output
+remains open whenever a facts-bearing repository is available on this
+machine. Defer T2 until the pull-based model shows its limits in
+practice.

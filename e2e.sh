@@ -41,6 +41,24 @@ echo secret > "$ROOT/private/secret.txt"
 git -C "$ROOT/private" add secret.txt
 git -C "$ROOT/private" commit -qm "should never be announced"
 
+# Hubnot collaboration facts live under refs/hn/* as append-only signed
+# histories pointed at chain heads (actor/proposal refs are named by
+# sha256 event digests; these are the documented fixture shapes). Build
+# the real shapes with plumbing only: an actor chain head (orphan
+# commit with its own tree) and a proposal chain head whose parent is
+# the actor head — fetching the proposal must deliver the whole edge.
+# BEFORE the daemon starts: the profile is built from the initial scan.
+HN_BLOB=$(printf 'signed fact: actor head\n' | git -C "$ROOT/src-repo" hash-object -w --stdin)
+HN_TREE=$(printf '100644 blob %s\tfact.json\n' "$HN_BLOB" | git -C "$ROOT/src-repo" mktree)
+HN_ACTOR_REF=refs/hn/actors/74e6e6ccc0e40cdf23f63832da8b665e47a4f9241c79025303dac69e795cee33
+HN_ACTOR_SHA=$(git -C "$ROOT/src-repo" commit-tree "$HN_TREE" -m "hn: actor chain head")
+git -C "$ROOT/src-repo" update-ref "$HN_ACTOR_REF" "$HN_ACTOR_SHA"
+HN_BLOB2=$(printf 'signed fact: proposal head\n' | git -C "$ROOT/src-repo" hash-object -w --stdin)
+HN_TREE2=$(printf '100644 blob %s\tfact.json\n' "$HN_BLOB2" | git -C "$ROOT/src-repo" mktree)
+HN_PROPOSAL_REF=refs/hn/proposals/c42b4993ba49901d7e44d32b3c073d613e458601254d7642745a10ae8ec0b4bd
+HN_PROPOSAL_SHA=$(git -C "$ROOT/src-repo" commit-tree "$HN_TREE2" -p "$HN_ACTOR_SHA" -m "hn: proposal chain head")
+git -C "$ROOT/src-repo" update-ref "$HN_PROPOSAL_REF" "$HN_PROPOSAL_SHA"
+
 # 2. the daemon
 GT_ROOT="$ROOT" \
 GT_STATE_FILE="$ROOT/seqs.txt" \
@@ -137,4 +155,37 @@ grep -q "handle: stickman" "$ROOT/project.show" || { echo "E2E FAIL: project han
 grep -q "name: stickman" "$ROOT/project.show" || { echo "E2E FAIL: project name"; exit 1; }
 grep -q "head: $DST_SHA" "$ROOT/project.show" || { echo "E2E FAIL: project head"; exit 1; }
 grep -q "pack: refs/heads/main = $PACK_IH" "$ROOT/project.show" || { echo "E2E FAIL: project pack binding"; exit 1; }
+
+# 9. Hubnot T0: collaboration facts ride the same path as code. The
+# profile-mode list must advertise refs/hn/* next to the code refs, and
+# a plain `git fetch --atomic` of +refs/hn/* — Hubnot's entire external
+# transport seam — must land the chain heads through the DHT.
+HN_LS=$(GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git ls-remote "gittorrent://$USER_KEY/src-repo" | tr '\t' ' ')
+echo "$HN_LS" | grep -q "^$HN_ACTOR_SHA $HN_ACTOR_REF\$" \
+    || { echo "E2E FAIL: profile did not advertise the actor chain"; exit 1; }
+echo "$HN_LS" | grep -q "^$HN_PROPOSAL_SHA $HN_PROPOSAL_REF\$" \
+    || { echo "E2E FAIL: profile did not advertise the proposal chain"; exit 1; }
+echo "$HN_LS" | grep -q "refs/heads/" \
+    || { echo "E2E FAIL: code refs missing next to hn refs"; exit 1; }
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git -C "$ROOT/dst" fetch --atomic "gittorrent://$USER_KEY/src-repo" \
+    "+refs/hn/*:refs/hn/*" > "$ROOT/hn-fetch.log" 2>&1 \
+    || { echo "E2E FAIL: atomic refs/hn/* fetch failed"; cat "$ROOT/hn-fetch.log"; exit 1; }
+[ "$(git -C "$ROOT/dst" rev-parse "$HN_ACTOR_REF")" = "$HN_ACTOR_SHA" ] \
+    || { echo "E2E FAIL: actor chain sha mismatch after transfer"; exit 1; }
+[ "$(git -C "$ROOT/dst" rev-parse "$HN_PROPOSAL_REF")" = "$HN_PROPOSAL_SHA" ] \
+    || { echo "E2E FAIL: proposal chain sha mismatch after transfer"; exit 1; }
+[ "$(git -C "$ROOT/dst" rev-parse "$HN_PROPOSAL_REF^")" = "$HN_ACTOR_SHA" ] \
+    || { echo "E2E FAIL: hn chain parentage did not survive transfer"; exit 1; }
+# Pushing to a gittorrent remote must fail with an explanation: the
+# helper is fetch-only (upstream never built a write side; see PLAN T2).
+if GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git -C "$ROOT/dst" push "gittorrent://$USER_KEY/src-repo" \
+        "HEAD:refs/hn/actors/keep-out" > "$ROOT/hn-push.log" 2>&1; then
+    echo "E2E FAIL: push to a gittorrent remote succeeded"
+    exit 1
+fi
+grep -qi "push" "$ROOT/hn-push.log" \
+    || { echo "E2E FAIL: push failed without explanation"; cat "$ROOT/hn-push.log"; exit 1; }
 echo "E2E OK"

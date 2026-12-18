@@ -202,6 +202,20 @@ mapped to a disposition. Items land in the milestone that fits them.
   descriptor verification primitive (M11) is the building block.
   *Not started; recorded as the next milestone on the discovery track.*
 
+- **Hubnot T0 — collaboration facts over the fetch seam (landed
+  2026-12-18)**: the M5 daemon scan already publishes every
+  `ls-remote` ref, so `refs/hn/*` namespaces ride profile-mode lists
+  unchanged (the earlier "advertise-only-heads" caveat in
+  `docs/HUBNOT-INTEGRATION.md` was unnecessary — see the T0 tier
+  note). The real defect was the remote helper answering one ack per
+  `fetch` line instead of once per fetch batch: git's post-batch
+  connectivity check then ran mid-`--atomic` batch and failed a
+  multi-chain Hubnot fetch although every object had arrived. e2e
+  section 9 now covers Hubnot-shaped actor/proposal chains end to end
+  (profile advertise, `git fetch --atomic +refs/hn/*:refs/hn/*`, chain
+  parentage, refuted push with an explanation). Push stays
+  fetch-only; T1 (actor-keyed discovery), T2 (write side) open.
+
 ## Testing doctrine
 
 1. **Bencode** is directly exposed to arbitrary network traffic, so it

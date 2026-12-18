@@ -4,7 +4,12 @@
 //! git drives us on stdin/stdout with the v1 helper dialect:
 //!   `capabilities`   -> `fetch\n\n` (the only capability we advertise)
 //!   `list`           -> `<sha> <refname>` per line, then an empty line
-//!   `fetch <sha> <ref>` at least once, then an empty line
+//!   `fetch <sha> <ref>` at least once, then an empty line: the helper
+//!                      serves every fetch line in the batch and answers
+//!                      ONCE, after the batch's empty line — a multi-ref
+//!                      (Hubnot, `--atomic`) batch is one transaction
+//!                      to git, so per-line acks would have git run its
+//!                      connectivity check mid-batch
 //! Objects reach git by running `git index-pack` over the received
 //! packfile inside the repo's object store — as upstream did via
 //! `git index-pack --stdin`; refs are updated by git itself from the
@@ -206,8 +211,6 @@ fn fetchSha(
 
 /// Runs the helper protocol over our own stdio. `argv` is the url the
 /// user cloned (the remote name is irrelevant here).
-/// Runs the helper protocol over our own stdio. `argv` is the url the
-/// user cloned (the remote name is irrelevant here).
 pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstrap_raw: []const u8, git_dir_env: []const u8) anyerror!void {
     const stdout = Io.File.stdout();
     const stdin = Io.File.stdin();
@@ -235,21 +238,27 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
         };
         const trimmed = std.mem.trim(u8, line, " \r\n\t");
         if (trimmed.len == 0) {
-            // git flush: with the v1 fetch dialect, we are done.
-            try writeOut(stdout, io, "\n");
+            // git's batch delimiter. This is the v1 fetch ack point:
+            // exactly one reply, after EVERY fetch line in the batch
+            // has been served, so git's post-batch connectivity check
+            // sees all objects (per-line acks made `git fetch
+            // --atomic` check mid-batch and fail). A closed stdout
+            // (git already gave up on us) hangs up quietly instead of
+            // dying with a stack trace over already-delivered data.
+            writeOut(stdout, io, "\n") catch return;
             return;
         }
         if (std.mem.eql(u8, trimmed, "capabilities")) {
-            try writeOut(stdout, io, "fetch\n\n");
+            writeOut(stdout, io, "fetch\n\n") catch return;
             continue;
         }
         if (std.mem.eql(u8, trimmed, "list")) {
             const refs = try listRefs(alloc, io, &arena_state, kind, bootstrap_raw, &node);
             for (refs) |kv| {
                 const out_line = try std.fmt.allocPrint(arena_state.allocator(), "{s} {s}\n", .{ kv.val.str, kv.key });
-                try writeOut(stdout, io, out_line);
+                writeOut(stdout, io, out_line) catch return;
             }
-            try writeOut(stdout, io, "\n");
+            writeOut(stdout, io, "\n") catch return;
             continue;
         }
         if (std.mem.startsWith(u8, trimmed, "fetch ")) {
@@ -258,10 +267,22 @@ pub fn runHelperMain(alloc: std.mem.Allocator, io: Io, url: []const u8, bootstra
             const sha = rest[0..space];
             try ensureNode(alloc, io, &node, bootstrap_raw);
             try fetchSha(alloc, io, node.?, sha, git_dir_env);
-            try writeOut(stdout, io, "\n");
+            // No reply here: the batch ack answers once, above.
             continue;
         }
-        // Unknown commands (option, push, ...) are ignored; git does not
+        // Upstream GitTorrent never built a write side, and there is
+        // none here (PLAN: Hubnot T2). git normally refuses much
+        // earlier — the capabilities line advertises no push — but a
+        // stray push line gets a real explanation, not dead silence.
+        if (std.mem.startsWith(u8, trimmed, "push")) {
+            Io.File.writeStreamingAll(
+                Io.File.stderr(),
+                io,
+                "gt-helper: gittorrent remotes are fetch-only; push is not implemented\n",
+            ) catch {};
+            continue;
+        }
+        // Unknown commands (option, ...) are ignored; git does not
         // depend on acks for them in this dialect.
     }
 }

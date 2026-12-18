@@ -166,8 +166,11 @@ flowchart TD
 
 Roadmap (feasibility researched in [docs/HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md)):
 
-1. **T0 — hours.** Profiles advertise `refs/hn/*`; the helper fetch path works
-   for Hubnot flows through plain git.
+1. **T0 — landed 2026-12-18.** The profile advertises every `refs/hn/*`
+   namespace next to the code refs, and a plain
+   `git fetch --atomic +refs/hn/*:refs/hn/*` — Hubnot's entire external
+   transport seam — lands the collaboration chains through the DHT
+   (e2e section 9; research in [docs/HUBNOT-INTEGRATION.md](docs/HUBNOT-INTEGRATION.md)).
 2. **T1 — the interesting one.** Each actor's device seeds its own repository
    and facts; the actor's ed25519 identity keys its BEP 44 profile. Facts
    become discoverable *by actor*, not by forge URL.
