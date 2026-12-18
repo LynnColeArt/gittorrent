@@ -987,6 +987,12 @@ test "two nodes: a real git packfile crosses the peer wire" {
 
 pub const pack_piece_len: usize = 16 * 1024;
 
+/// Requests kept in flight while downloading a pack torrent. Covers
+/// the round-trip latency of one window per transfer step; sized so
+/// the local case stays snappy and a WAN case still keeps a link busy
+/// (16 pieces = 256 KiB outstanding).
+pub const pack_piece_window: usize = 16;
+
 const PieceRequest = struct {
     index: usize,
     begin: usize,
@@ -1238,53 +1244,72 @@ pub fn torrentDownload(
 
     const result = try alloc.alloc(u8, total_len);
     errdefer alloc.free(result);
-    var remaining = n_pieces;
 
-    var round_arena = std.heap.ArenaAllocator.init(alloc);
-    defer round_arena.deinit();
+    // Pipelined retrieval: keep a sliding window of requests in flight
+    // instead of one request/response round trip at a time. After
+    // TCP_NODELAY this window is what stands between the fetch wall and
+    // bandwidth on any real network. The seeder answers frames in
+    // order, but matching by piece index keeps that an implementation
+    // detail, not a protocol promise.
+    const done = try alloc.alloc(bool, n_pieces);
+    defer alloc.free(done);
+    @memset(done, false);
+    var remaining = n_pieces;
+    var requested: usize = 0;
+
+    var frame_arena = std.heap.ArenaAllocator.init(alloc);
+    defer frame_arena.deinit();
 
     while (remaining > 0) {
-        for (0..n_pieces) |idx| {
-            // Skip completed pieces.
-            const r0 = idx * piece_len;
-            const r1 = @min(r0 + piece_len, total_len);
-            _ = round_arena.reset(.retain_capacity);
-            const ra = round_arena.allocator();
+        // Refill the window: outstanding pieces are what has been
+        // requested and not yet verified.
+        const outstanding = requested - (n_pieces - remaining);
+        if (outstanding < pack_piece_window and requested < n_pieces) {
+            const send_count = @min(pack_piece_window - outstanding, n_pieces - requested);
+            _ = frame_arena.reset(.retain_capacity);
+            const ra = frame_arena.allocator();
+            var batch: std.ArrayList(u8) = .empty;
+            defer batch.deinit(ra);
+            var k: usize = 0;
+            while (k < send_count) : (k += 1) {
+                const idx = requested + k;
+                const r0 = idx * piece_len;
+                const r1 = @min(r0 + piece_len, total_len);
+                try appendPieceRequest(ra, &batch, .{ .index = idx, .begin = 0, .length = r1 - r0 });
+            }
+            try conn.writeAll(batch.items);
+            requested += send_count;
+        }
 
-            // request the piece (single block; packs are small)
-            var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(ra);
-            try appendPieceRequest(ra, &out, .{ .index = idx, .begin = 0, .length = r1 - r0 });
-            try conn.writeAll(out.items);
-
-            // read frames until the piece for this index arrives
-            var got = false;
-            while (!got) {
-                const frame = try conn.readFrame(ra, timeout_ms);
-                const f = frame orelse continue;
-                switch (f.msg_id) {
-                    1 => {}, // unchoke: assumed; both peers are ours
-                    7 => {
-                        if (f.payload.len < 8) return error.ProtocolMalformed;
-                        const p_idx = std.mem.readInt(u32, f.payload[0..4], .big);
-                        const p_begin = std.mem.readInt(u32, f.payload[4..8], .big);
-                        const chunk = f.payload[8..];
-                        if (p_idx != idx or p_begin % piece_len != 0) continue;
-                        @memcpy(result[r0 + p_begin .. r0 + p_begin + chunk.len], chunk);
-                        if (r0 + p_begin + chunk.len == r1) got = true;
-                    },
-
-                    else => {},
+        _ = frame_arena.reset(.retain_capacity);
+        const ra = frame_arena.allocator();
+        const frame = try conn.readFrame(ra, timeout_ms);
+        const f = frame orelse continue;
+        switch (f.msg_id) {
+            1 => {}, // unchoke: informational
+            7 => {
+                if (f.payload.len < 8) return error.ProtocolMalformed;
+                const p_idx: usize = std.mem.readInt(u32, f.payload[0..4], .big);
+                const p_begin: usize = std.mem.readInt(u32, f.payload[4..8], .big);
+                const chunk = f.payload[8..];
+                if (p_idx >= n_pieces or done[p_idx]) continue;
+                const r0 = p_idx * piece_len;
+                const r1 = @min(r0 + piece_len, total_len);
+                if (p_begin % piece_len != 0 or p_begin + chunk.len > r1 - r0) {
+                    return error.ProtocolMalformed;
                 }
-            }
-            // verify
-            var h: [20]u8 = undefined;
-            std.crypto.hash.Sha1.hash(result[r0..r1], &h, .{});
-            const want = pieces_field.str[idx * 20 ..][0..20];
-            if (!std.mem.eql(u8, &h, want)) {
-                return error.HashMismatch;
-            }
-            remaining -= 1;
+                @memcpy(result[r0 + p_begin .. r0 + p_begin + chunk.len], chunk);
+                if (r0 + p_begin + chunk.len != r1) continue; // piece not complete yet
+                var h: [20]u8 = undefined;
+                std.crypto.hash.Sha1.hash(result[r0..r1], &h, .{});
+                const want = pieces_field.str[p_idx * 20 ..][0..20];
+                if (!std.mem.eql(u8, &h, want)) {
+                    return error.HashMismatch;
+                }
+                done[p_idx] = true;
+                remaining -= 1;
+            },
+            else => {},
         }
     }
     return result;
