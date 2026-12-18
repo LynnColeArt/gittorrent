@@ -71,6 +71,20 @@ case "$PUSHER_KEY" in
     *) echo "E2E FAIL: no pusher key derived"; exit 1 ;;
 esac
 
+# The private repo (R1): capability marker instead of an export
+# marker; its capability secret is a FIXED hex fixture so this section
+# is deterministic and offline. Starts with an EMPTY shares list.
+git init -q "$ROOT/sec-repo"
+git -C "$ROOT/sec-repo" config user.email t@example.com
+git -C "$ROOT/sec-repo" config user.name "gt-e2e"
+echo "peer-to-peer git works" > "$ROOT/sec-repo/hello.txt"
+echo "private" > "$ROOT/sec-repo/secret.txt"
+git -C "$ROOT/sec-repo" add hello.txt secret.txt
+git -C "$ROOT/sec-repo" commit -qm "e2e seed commit"
+printf '%s' "5151515151515151515151515151515151515151515151515151515151515151" | xxd -r -p > "$ROOT/sec-repo/.git/gittorrent-capability"
+chmod 600 "$ROOT/sec-repo/.git/gittorrent-capability"
+: > "$ROOT/sec-repo/.git/gittorrent-shares"
+
 # 2. the daemon
 GT_ROOT="$ROOT" \
 GT_STATE_FILE="$ROOT/seqs.txt" \
@@ -78,6 +92,7 @@ GT_IDENTITY_FILE="$ROOT/identity.seed" \
 GT_ACTOR_KEY_FILE="$ROOT/actor.seed" \
 GT_PUSH_KEYS="$PUSHER_KEY" \
 GT_PACK_CACHE="$ROOT/packs" \
+GT_REANNOUNCE_MS=5000 \
 "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
 
@@ -262,4 +277,80 @@ GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_PUSHER_KEY_FILE="$ROOT/pusher.seed" PATH="
     git -C "$ROOT/dst" push "gittorrent://$USER_KEY/private" \
     "main:refs/heads/main" > "$ROOT/push-priv.log" 2>&1 \
     && { echo "E2E FAIL: the unexported repo accepted a push"; exit 1; }
+# 12. M10 private swarms (docs/PRIVATE-SWARMS.md): a repository with
+# the capability file is a sealed swarm — announced ONLY at its
+# rendezvous, listed in NO profile, served only behind the wire-MAC
+# gate. Fixtures are fixed hex constants so the section is
+# deterministic and offline.
+SEC_CAP_HEX=$(printf '5151515151515151515151515151515151515151515151515151515151515151')
+MEMBER_HEX=$(printf '7777777777777777777777777777777777777777777777777777777777777777')
+printf '%s' "$SEC_CAP_HEX" | xxd -r -p > "$ROOT/sec-repo/.git/gittorrent-capability"
+chmod 600 "$ROOT/sec-repo/.git/gittorrent-capability"
+: > "$ROOT/sec-repo/.git/gittorrent-shares"
+head -c 32 /dev/zero | xxd -r -p > "$ROOT/member.seed"
+printf '%s' "$MEMBER_HEX" | xxd -r -p > "$ROOT/member.seed"
+MEMBER_KEY=$("$BIN/gt" x25519-key "$ROOT/member.seed")
+case "$MEMBER_KEY" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+    *) echo "E2E FAIL: no member x25519 key derived"; exit 1 ;;
+esac
+
+# 12a. With ZERO members the keyring item opens for nobody: the helper
+# fails closed (an unshared private swarm has exactly zero readers).
+rm -rf "$ROOT/sec-a"
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_X25519_KEY_FILE="$ROOT/member.seed" PATH="$BIN:$PATH" \
+    git clone "gittorrents://$SEC_CAP_HEX/sec-repo" "$ROOT/sec-a" > "$ROOT/clone-sec-empty.log" 2>&1 \
+    && { echo "E2E FAIL: memberless private swarm was cloneable"; exit 1; }
+rm -rf "$ROOT/sec-a"
+
+# 12b. The private repo resolves nothing through the public profile:
+# its very name is unknown, and no commit sha of it was ever announced.
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" PATH="$BIN:$PATH" \
+    git clone "gittorrent://$USER_KEY/sec-repo" "$ROOT/sec-pub" > "$ROOT/clone-sec-pub.log" 2>&1 \
+    && { echo "E2E FAIL: private repo resolved through the public profile"; exit 1; }
+rm -rf "$ROOT/sec-pub"
+
+# 12c. The member joins (hubnot's `hn sharing add` shape: the actor's
+# X25519 pubkey appended to the shares list); the daemon republishes
+# the keyring at its announce gate, and the full loop lands history.
+printf 'x25519:%s\n' "$MEMBER_KEY" > "$ROOT/sec-repo/.git/gittorrent-shares"
+attempt=0
+while :; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 12 ]; then
+        echo "E2E FAIL: private clone did not succeed"
+        cat "$ROOT"/clone-sec-*.log 2>/dev/null; echo "--- helper stderr:"; tail -6 "$ROOT/stderr.log" 2>/dev/null
+        exit 1
+    fi
+    GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_X25519_KEY_FILE="$ROOT/member.seed" PATH="$BIN:$PATH" \
+        git clone "gittorrents://$SEC_CAP_HEX/sec-repo" "$ROOT/sec" > "$ROOT/clone-sec-$attempt.log" 2>&1 && break
+    rm -rf "$ROOT/sec"
+    sleep 1
+done
+SEC_SHA=$(git -C "$ROOT/sec-repo" rev-parse HEAD)
+CLONE_SEC_SHA=$(git -C "$ROOT/sec" rev-parse HEAD)
+[ "$SEC_SHA" = "$CLONE_SEC_SHA" ] || { echo "E2E FAIL: private clone head mismatch"; exit 1; }
+grep -q "peer-to-peer git works" "$ROOT/sec/hello.txt" || { echo "E2E FAIL: private clone content mismatch"; exit 1; }
+
+# 12d. A NON-member's key opens no wrap: fail closed at the keyring.
+printf '9999999999999999999999999999999999999999999999999999999999999999' | xxd -r -p > "$ROOT/outsider.seed"
+rm -rf "$ROOT/sec-out"
+GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_X25519_KEY_FILE="$ROOT/outsider.seed" PATH="$BIN:$PATH" \
+    git clone "gittorrents://$SEC_CAP_HEX/sec-repo" "$ROOT/sec-out" > "$ROOT/clone-sec-out.log" 2>&1 \
+    && { echo "E2E FAIL: non-member opened the private swarm"; exit 1; }
+rm -rf "$ROOT/sec-out"
+
+# 12e. Bad gittorrents:// URL shapes are refused before any DHT or
+# file access (uppercase hex, wrong length, query fragment).
+HEX62=$(printf '%062d' 0 | tr '0' '5')
+HEX63=$(printf '%063d' 0 | tr '0' '5')
+HEX64=$(printf '%064d' 0 | tr '0' '5')
+for BAD_CAP in "gittorrents://0A${HEX62}/sec-repo" "gittorrents://${HEX63}/sec-repo" "gittorrents://${HEX64}/sec-repo?q=1"; do
+    rm -rf "$ROOT/sec-bad"
+    GT_BOOTSTRAP="127.0.0.1:$DHT_PORT" GT_X25519_KEY_FILE="$ROOT/member.seed" PATH="$BIN:$PATH" \
+        git clone "$BAD_CAP" "$ROOT/sec-bad" > "$ROOT/clone-sec-bad.log" 2>&1 \
+        && { echo "E2E FAIL: bad capability URL accepted: $BAD_CAP"; exit 1; }
+    rm -rf "$ROOT/sec-bad"
+done
+
 echo "E2E OK"

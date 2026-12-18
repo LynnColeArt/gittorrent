@@ -34,6 +34,8 @@ const publish_mod = @import("publish.zig");
 const bep44 = @import("bep44.zig");
 const hex = @import("hex.zig");
 const packdriver = @import("packdriver.zig");
+const metainfo_mod = @import("metainfo.zig");
+const privacy = @import("privacy.zig");
 
 const FsError = std.Io.Dir.CreateDirPathError || std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.Writer.Error;
 const hex_len = 40;
@@ -56,6 +58,11 @@ pub const HelperError = dht_mod.RpcError || packdriver.DriverError || error{
     BadBootstrap,
     UnknownRepo,
     NoPeers,
+    /// The keyring exists but none of its wraps opens with the
+    /// member's key (or no member key is configured): fail closed.
+    NoMembership,
+    /// The keyring item is missing or unacceptable.
+    NoKeyring,
     OutOfMemory,
     Io,
 };
@@ -80,11 +87,21 @@ pub fn parseBootstrap(alloc: std.mem.Allocator, raw: []const u8) HelperError![]d
 const UrlKind = union(enum) {
     /// BEP 44 profile: root item key hex -> repo.
     profile: UrlProfile,
+    /// Private swarm: the 32-byte capability secret -> repo (R1).
+    private: privacy.CapabilityUrl,
     /// Plain git:// passthrough for ref discovery.
     git: []const u8,
 };
 
 pub fn parseUrl(rest: []const u8) HelperError!UrlKind {
+    // A gittorrents:// URL is refused whole when its shape is wrong:
+    // it is OUR scheme, never a git:// passthrough (docs/PRIVATE-
+    // SWARMS.md: bad URL shapes are refused before any network or file
+    // access).
+    if (std.mem.startsWith(u8, rest, "gittorrents://")) {
+        const parsed = privacy.parseCapabilityUrl(rest) catch return error.BadUrl;
+        return .{ .private = parsed };
+    }
     // git passes the full URL; strip the scheme when present.
     var after_scheme = rest;
     if (std.mem.startsWith(u8, rest, "gittorrent://")) {
@@ -102,6 +119,7 @@ pub fn parseUrl(rest: []const u8) HelperError!UrlKind {
         }
         return .{ .profile = .{ .root_hex = root_hex, .repo = after_scheme[hex_len + 1 ..] } };
     }
+
     // Otherwise: git:// passthrough of the remainder.
     return .{ .git = after_scheme };
 }
@@ -218,10 +236,129 @@ fn fetchSha(
         else => error.Io,
     };
 }
+// Private swarms (docs/PRIVATE-SWARMS.md): capability fetch flow
+// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Remote-helper main loop
-// ---------------------------------------------------------------------------
+/// The member's X25519 key pair from GT_X25519_KEY_FILE (32 raw bytes:
+/// the member's ed25519 actor seed, converted exactly the way hubnot
+/// converts when it lists members). Missing or truncated file = the
+/// member cannot open the keyring (fail closed).
+fn loadMemberKey(io: Io, path: []const u8) HelperError![32]u8 {
+    if (path.len == 0) return error.NoMembership;
+    const f = Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.NoMembership;
+    defer f.close(io);
+    var rbuf: [64]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    var seed: [32]u8 = undefined;
+    const got = r.interface.take(32) catch return error.NoMembership;
+    if (got.len != 32) return error.NoMembership;
+    @memcpy(&seed, got[0..32]);
+    const kp = privacy.x25519FromEd25519Seed(&seed) catch return error.NoMembership;
+    return kp.secret_key;
+}
+
+/// Derives the fetch plan from the capability: rendezvous, wire MAC,
+/// keeper item key -> keyring item (signature verified by getItem) ->
+/// unwrap the content key with the member's key. The recovered key is
+/// cross-checked against the capability's own derivation for the
+/// item's generation; any disagreement fails closed.
+fn privatePlanOf(
+    node: *dht_mod.Dht,
+    arena: std.mem.Allocator,
+    pu: *const privacy.CapabilityUrl,
+    member_secret: *const [32]u8,
+) HelperError!wire.PrivatePlan {
+    const keeper_seed = privacy.keeperSeed(&pu.secret);
+    const item_key = privacy.keeperItemKey(&keeper_seed);
+    const item = (node.getItem(&item_key) catch return error.NoKeyring) orelse return error.NoKeyring;
+    defer bep44.freeItem(item, node.alloc);
+    const payload = privacy.parseKeyringValue(arena, item.v) catch return error.NoKeyring;
+    const recovered = privacy.unwrapKey(payload.wraps, member_secret) catch return error.NoMembership;
+    const derived = privacy.contentKey(&pu.secret, payload.generation) catch return error.NoKeyring;
+    if (!std.mem.eql(u8, &derived, &recovered)) return error.NoKeyring;
+    return .{
+        .content_key = recovered,
+        .generation = payload.generation,
+        .wire_mac = privacy.wireMac(&pu.secret),
+    };
+}
+
+/// Candidate seeders under the swarm's rendezvous (get_peers, dedup,
+/// bounded).
+fn privatePeersOf(node: *dht_mod.Dht, alloc: std.mem.Allocator, rend: *const [20]u8) ![]dht_mod.Addr {
+    const res = try node.getPeers(rend.*, true);
+    defer node.freeResult(res);
+    var addrs: std.ArrayList(dht_mod.Addr) = .empty;
+    errdefer addrs.deinit(alloc);
+    for (res.peers) |peer| {
+        var dup = false;
+        for (addrs.items) |have| {
+            dup = std.mem.eql(u8, &have.ip, &peer.addr.ip) and have.port == peer.addr.port;
+            if (dup) break;
+        }
+        if (dup) continue;
+        try addrs.append(alloc, .{ .ip = peer.addr.ip, .port = peer.addr.port });
+        if (addrs.items.len == 8) break;
+    }
+    return addrs.toOwnedSlice(alloc);
+}
+
+/// Fetches the private swarm's complete-history pack and lands it in
+/// the repo's object store (`git index-pack --stdin`). The pack is the
+/// WHOLE repo (every ref), so one fetch per session is all git needs:
+/// `*fetched` short-circuits repeat fetch lines of the same batch.
+/// Everything derives from the capability; no commit sha is uttered on
+/// the DHT or the wire.
+fn fetchPrivateSha(
+    alloc: std.mem.Allocator,
+    io: Io,
+    node: *dht_mod.Dht,
+    pu: *const privacy.CapabilityUrl,
+    member_key_path: []const u8,
+    git_dir_env: []const u8,
+    fetched: *bool,
+) (HelperError || FsError)!void {
+    if (fetched.*) return;
+    const member_secret = try loadMemberKey(io, member_key_path);
+    var rend = privacy.rendezvous(&pu.secret);
+    _ = &rend;
+
+    var plan_arena = std.heap.ArenaAllocator.init(alloc);
+    defer plan_arena.deinit();
+    const plan = try privatePlanOf(node, plan_arena.allocator(), pu, &member_secret);
+
+    const addrs = privatePeersOf(node, alloc, &rend) catch return error.NoPeers;
+    defer alloc.free(addrs);
+    if (addrs.len == 0) return error.NoPeers;
+
+    var path_buf: [512]u8 = undefined;
+    const pack_dir = if (git_dir_env.len > 0)
+        std.fmt.bufPrint(&path_buf, "{s}/objects/pack", .{git_dir_env}) catch return error.Io
+    else
+        ".git/objects/pack";
+    var rend_hex: [40]u8 = undefined;
+    hex.encodeBytes20(&rend_hex, &rend);
+    var part_buf: [570]u8 = undefined;
+    const part_path = std.fmt.bufPrint(&part_buf, "{s}/gt-priv-{s}.pack.part", .{ pack_dir, rend_hex }) catch return error.Io;
+    const index_argv = [_][]const u8{ "git", "index-pack", "--stdin" };
+    const fetch_mod = @import("fetch.zig");
+    fetch_mod.fetchPrivatePackToGit(
+        alloc,
+        io,
+        addrs,
+        &rend,
+        &plan,
+        &index_argv,
+        part_path,
+        fetch_mod.default_state_suffix,
+        3000,
+    ) catch |e| return switch (e) {
+        error.NoPeers => error.NoPeers,
+        else => error.Io,
+    };
+    fetched.* = true;
+}
+
 
 /// Runs the helper protocol over our own stdio. `argv` is the url the
 /// user cloned (the remote name is irrelevant here). The push path
@@ -241,6 +378,7 @@ pub fn runHelperMain(
 
     const kind = try parseUrl(url);
     const pusher_key_path: []const u8 = if (env_map.get("GT_PUSHER_KEY_FILE")) |v| v else "";
+    const member_key_path: []const u8 = if (env_map.get("GT_X25519_KEY_FILE")) |v| v else "";
 
     // DHT node for the fetch path (created on demand).
     var node: ?*dht_mod.Dht = null;
@@ -252,6 +390,11 @@ pub fn runHelperMain(
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
+
+    // One complete-history pack per private session, like git's own
+    // "everything at once" negotiation: repeat fetch lines cost
+    // nothing.
+    var priv_fetched: bool = false;
 
     // Push batch under collection (v1 push dialog: `push <src>:<dst>`
     // lines, terminated by a blank line; status comes after it).
@@ -306,7 +449,7 @@ pub fn runHelperMain(
             continue;
         }
         if (std.mem.startsWith(u8, trimmed, "list")) {
-            const refs = try listRefs(alloc, io, &arena_state, kind, bootstrap_raw, &node);
+            const refs = try listRefs(alloc, io, &arena_state, kind, bootstrap_raw, &node, member_key_path);
             for (refs) |kv| {
                 const out_line = try std.fmt.allocPrint(arena_state.allocator(), "{s} {s}\n", .{ kv.val.str, kv.key });
                 writeOut(stdout, io, out_line) catch return;
@@ -342,7 +485,14 @@ pub fn runHelperMain(
             const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
             const sha = rest[0..space];
             try ensureNode(alloc, io, &node, bootstrap_raw);
-            try fetchSha(alloc, io, node.?, sha, git_dir_env);
+            switch (kind) {
+                .private => |pu| {
+                    // The complete-history pack: one fetch per session,
+                    // whatever the batch's ref count.
+                    try fetchPrivateSha(alloc, io, node.?, &pu, member_key_path, git_dir_env, &priv_fetched);
+                },
+                else => try fetchSha(alloc, io, node.?, sha, git_dir_env),
+            }
             // No reply here: the batch ack answers once, above.
             continue;
         }
@@ -412,14 +562,36 @@ fn listRefs(
     arena_state: *std.heap.ArenaAllocator,
     kind: UrlKind,
     bootstrap_raw: []const u8,
-    node: *?*dht_mod.Dht,
+    node_slot: *?*dht_mod.Dht,
+    member_key_path: []const u8,
 ) anyerror![]const bencode.KV {
     switch (kind) {
+        .private => |pu| {
+            // Private swarm: refs come OUT OF the sealed metainfo
+            // (`gt-refs`, docs/PRIVATE-SWARMS.md R2), decrypted with
+            // the content key the member unwrapped from the keyring.
+            // A non-member resolves nothing at all (fail closed). The
+            // node is created on demand exactly like the profile path.
+            try ensureNode(alloc, io, node_slot, bootstrap_raw);
+            const node = node_slot.* orelse return error.Io;
+            const member_secret = try loadMemberKey(io, member_key_path);
+            var rend = privacy.rendezvous(&pu.secret);
+            _ = &rend;
+            const arena = arena_state.allocator();
+            const plan = try privatePlanOf(node, arena, &pu, &member_secret);
+            const addrs = try privatePeersOf(node, alloc, &rend);
+            defer alloc.free(addrs);
+            if (addrs.len == 0) return error.NoPeers;
+            var meta = wire.torrentFetchMeta(alloc, io, addrs, &rend, 3000, &plan) orelse return error.NoPeers;
+            defer meta.free(alloc);
+            const plain = try privacy.openMetaFrame(arena, meta.bytes, &plan.content_key, false);
+            return metainfo_mod.privateRefs(arena, plain);
+        },
         .profile => |p| {
-            try ensureNode(alloc, io, node, bootstrap_raw);
+            try ensureNode(alloc, io, node_slot, bootstrap_raw);
             const bootstrap = try parseBootstrap(alloc, bootstrap_raw);
             defer alloc.free(bootstrap);
-            const resolved = try resolveProfileRepo(node.*.?, arena_state.allocator(), &p.root_hex, p.repo);
+            const resolved = try resolveProfileRepo(node_slot.*.?, arena_state.allocator(), &p.root_hex, p.repo);
             return resolved;
         },
         .git => |rest| {
@@ -490,6 +662,7 @@ fn repoOf(kind: UrlKind) []const u8 {
     return switch (kind) {
         .git => "",
         .profile => |p| p.repo,
+        .private => "",
     };
 }
 
@@ -568,6 +741,7 @@ fn runPushBatch(
             // Push makes sense only against a profile URL (nothing to
             // discover by under the git:// passthrough).
             .git => try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "push needs a profile URL (gittorrent://<key>/<repo>)" }),
+            .private => try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "push to a private capability is not supported" }),
             .profile => {
                 try updates.append(arena, .{ .refname = try arena.dupe(u8, p.dst), .sha_hex = sha });
                 try statuses.append(arena, .{ .dst = p.dst, .ok = true, .why = "" });
@@ -687,6 +861,9 @@ fn runPushBatch(
     const p: UrlProfile = switch (kind) {
         .profile => |pp| pp,
         .git => return,
+        // The per-line statuses above already refused a private
+        // capability (push to one is not supported); nothing to do.
+        .private => return,
     };
     const refs = resolveProfileRepo(node, arena, &p.root_hex, p.repo) catch {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} profile unreachable for repo", .{u.refname});

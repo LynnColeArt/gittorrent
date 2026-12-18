@@ -243,6 +243,9 @@ pub fn metaFrameSealed(frame: []const u8) bool {
 // R4: the ut_gittorrent handshake proof
 // ---------------------------------------------------------------------------
 
+/// Length of the R4 handshake proof (HMAC-SHA256 output).
+pub const proof_len = 32;
+
 /// The `mp` extension-handshake field:
 /// `HMAC-SHA256(wire_mac, rendezvous || reserved || handshake bytes)`,
 /// where the handshake bytes are the sender's 20-byte peer id and

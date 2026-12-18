@@ -1092,6 +1092,159 @@ pub const max_serve_threads: usize = 64;
 /// Per-connection body; runs on its own thread so a slow client — or a
 /// cold multi-GB pack build triggered by its ask — cannot wedge the
 /// accept loop or the other serve threads.
+/// Builds the complete-history pack for a private entry into the disk
+/// cache (`gt-priv-<rendezvous>.pack`), the sealed-metainfo frame, and
+/// the plaintext metainfo, storing all three into the entry. The build
+/// runs off `mu` under `build_mu` (same discipline as the public
+/// cache); a failed build removes its partial file.
+fn ensurePrivatePack(d: *Daemon, pe: *PrivateEntry) bool {
+    {
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
+        if (pe.sealed_meta != null) return true;
+    }
+    d.build_mu.lockUncancelable(d.io);
+    defer d.build_mu.unlock(d.io);
+    // Re-check after queuing (another serve may have built it).
+    {
+        d.mu.lockUncancelable(d.io);
+        defer d.mu.unlock(d.io);
+        if (pe.sealed_meta != null) return true;
+    }
+    return buildPrivatePack(d, pe);
+}
+
+fn buildPrivatePack(d: *Daemon, pe: *PrivateEntry) bool {
+    const fs = Dir.cwd();
+    var rend_hex: [40]u8 = undefined;
+    hex.encodeBytes20(&rend_hex, &pe.rendezvous);
+    const path = std.fmt.allocPrint(d.alloc, "{s}/gt-priv-{s}.pack", .{ d.opts.pack_cache_dir, rend_hex }) catch return false;
+    errdefer {
+        fs.deleteFile(d.io, path) catch {};
+        d.alloc.free(path);
+    }
+    {
+        const f = fs.createFile(d.io, path, .{ .truncate = true }) catch return false;
+        defer f.close(d.io);
+        packdriver.packAllToFile(d.io, pe.repo_dir, f) catch return false;
+    }
+    const total_len = totalLenOf(d, path);
+    if (total_len == 0) return false;
+
+    // Refs travel INSIDE the metainfo (sealed to members) in canonical
+    // name order; nothing ref-shaped ever reaches the DHT for a private
+    // repo.
+    const ls_refs = packdriver.lsRemote(d.alloc, d.io, pe.repo_dir, ".") catch return false;
+    defer {
+        for (ls_refs) |r| {
+            d.alloc.free(r.name);
+            d.alloc.free(r.sha_hex);
+        }
+        d.alloc.free(ls_refs);
+    }
+    // profile.RefEntry form for the metainfo builder (both fields
+    // copied, so the metainfo does not alias the ls-remote names).
+    const refs = d.alloc.alloc(profile_mod.RefEntry, ls_refs.len) catch return false;
+    defer d.alloc.free(refs);
+    for (ls_refs, 0..) |r, i| {
+        refs[i] = .{ .name = r.name, .sha_hex = r.sha_hex };
+    }
+
+    var meta: metainfo_mod.Metainfo = blk: {
+        const f = fs.openFile(d.io, path, .{ .mode = .read_only }) catch return false;
+        defer f.close(d.io);
+        var name_buf: [256]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "{s}.pack", .{basename(pe.repo_dir)}) catch "history.pack";
+        break :blk metainfo_mod.buildPrivateFromFile(d.alloc, d.io, name, f, total_len, metainfo_mod.pieceLenFor(total_len), refs) catch return false;
+    };
+    errdefer meta.free(d.alloc);
+    const sealed = privacy.sealMeta(d.alloc, meta.info_bencoded, &pe.content_key) catch return false;
+    errdefer d.alloc.free(sealed);
+
+    // The private pack torrent is a REAL torrent on the DHT too — but
+    // only at the swarm's rendezvous (already announced at the gate);
+    // no pack infohash is announced, no sha, nothing extra. (The
+    // announcePeer below is intentionally omitted: the rendezvous
+    // carries the swarm, per docs/PRIVATE-SWARMS.md.)
+
+    d.mu.lockUncancelable(d.io);
+    defer d.mu.unlock(d.io);
+    if (pe.sealed_meta != null) {
+        // Built concurrently under build_mu; the entry already holds
+        // identical bytes (the build is deterministic), so keep the
+        // installed copy and free this one.
+        d.alloc.free(sealed);
+        meta.free(d.alloc);
+        d.alloc.free(path);
+        return true;
+    }
+    pe.plain_meta = meta;
+    pe.plain_total = total_len;
+    pe.pack_path = path;
+    pe.sealed_meta = sealed;
+    return true;
+}
+
+/// The per-connection serve handle for a private entry: the open pack
+/// file plus a private copy of the sealed frame, so an entry rebuild
+/// (none happens in practice) or teardown cannot invalidate a serve.
+const PrivatePackSrc = struct {
+    alloc: std.mem.Allocator,
+    io: Io,
+    file: Io.File,
+    info_bencoded: []u8,
+
+    fn readAt(src_any: *anyopaque, buf: []u8, offset: usize) wire.ReadAtError!void {
+        const self: *PrivatePackSrc = @ptrCast(@alignCast(src_any));
+        const got = self.file.readPositionalAll(self.io, buf, offset) catch return error.Io;
+        if (got != buf.len) return error.Io;
+    }
+
+    fn deinit(src_any: *anyopaque) void {
+        const self: *PrivatePackSrc = @ptrCast(@alignCast(src_any));
+        self.file.close(self.io);
+        self.alloc.free(self.info_bencoded);
+        self.alloc.destroy(self);
+    }
+};
+
+/// torrent-mode source for a private rendezvous: serves the sealed
+/// frame as BEP 9 metadata and ciphertext pieces per R2.
+fn privatePackSource(ctx: *anyopaque, infohash: *const [20]u8) ?wire.TorrentPack {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    d.mu.lockUncancelable(d.io);
+    defer d.mu.unlock(d.io);
+    const pe = d.private_repos.get(infohash.*) orelse return null;
+    const sealed = pe.sealed_meta orelse return null;
+    const file = Dir.cwd().openFile(d.io, pe.pack_path.?, .{ .mode = .read_only }) catch return null;
+    const sealed_copy = d.alloc.dupe(u8, sealed) catch {
+        file.close(d.io);
+        return null;
+    };
+    const src = d.alloc.create(PrivatePackSrc) catch {
+        d.alloc.free(sealed_copy);
+        file.close(d.io);
+        return null;
+    };
+    src.* = .{
+        .alloc = d.alloc,
+        .io = d.io,
+        .file = file,
+        .info_bencoded = sealed_copy,
+    };
+    // `total_len` is the WIRE length: plaintext total + one tag per
+    // piece.
+    return .{
+        .info_bencoded = sealed_copy,
+        .total_len = pe.plain_total + pe.plain_meta.?.piece_hashes.len * privacy.aead_tag_len,
+        .publisher_hex = null,
+        .src = src,
+        .readAt = PrivatePackSrc.readAt,
+        .deinit = PrivatePackSrc.deinit,
+        .privacy = .{ .content_key = pe.content_key, .generation = pe.generation },
+    };
+}
+
 fn serveOne(d: *Daemon, stream: net.Stream) void {
     defer _ = d.active_serves.fetchSub(1, .release);
     // Handshake first: the rendezvous infohash tells us which pack is
@@ -1101,6 +1254,38 @@ fn serveOne(d: *Daemon, stream: net.Stream) void {
         stream.close(d.io);
         return;
     };
+    d.mu.lockUncancelable(d.io);
+    const priv: ?*PrivateEntry = blk: {
+        if (d.private_repos.get(conn.rendezvous_infohash)) |pe| {
+            break :blk pe;
+        }
+        break :blk null;
+    };
+    d.mu.unlock(d.io);
+
+    if (priv) |pe| {
+        // R4: the capability swarm serves nothing before the `mp`
+        // proof verifies. Missing or wrong proofs are answered with
+        // NOTHING for a drip-fed 1-2 s (a failed probe is
+        // indistinguishable from a slow peer), then dropped.
+        conn.exchangeExtensions() catch {
+            conn.close();
+            return;
+        };
+        if (!wire.privacyProofOk(&conn, &pe.wire_mac)) {
+            d.io.sleep(.{ .nanoseconds = private_drop_delay_ns }, .awake) catch {};
+            conn.close();
+            return;
+        }
+        if (!ensurePrivatePack(d, pe)) {
+            conn.close();
+            return;
+        }
+        wire.serveTorrentConn(&conn, .{ .ctx = d, .packForInfohash = privatePackSource }) catch {};
+        conn.close();
+        return;
+    }
+
     const served = torrentMetaFor(d, &conn.rendezvous_infohash);
     if (served) |ti| {
         conn.metadata_size = ti.info_len;
@@ -1117,6 +1302,10 @@ fn serveOne(d: *Daemon, stream: net.Stream) void {
     }
     conn.close();
 }
+
+/// The R4 drip-fed delay: 1.5 s sits inside the contract's 1–2 s
+/// window.
+const private_drop_delay_ns: u64 = 1_500_000_000;
 
 /// Accept loop; call on a dedicated thread (or inline for tests). Each
 /// accepted connection gets a serve thread (capped at

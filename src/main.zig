@@ -14,6 +14,7 @@ const profile_mod = @import("profile.zig");
 const helper = @import("helper.zig");
 const bep44 = @import("bep44.zig");
 const dht_mod = @import("dht.zig");
+const privacy = @import("privacy.zig");
 
 pub const version = "0.1.0";
 
@@ -43,6 +44,11 @@ const usage_text =
     \\                  the helper signs publications with the same
     \\                  seed file (GT_PUSHER_KEY_FILE)
     \\                  gt pusher-key <seed-file 32 raw bytes>
+    \\  x25519-key      print the X25519 public key of a member's
+    \\                  ed25519 actor seed: the value a private swarm's
+    \\                  gittorrent-shares file lists (helpers open the
+    \\                  keyring with the same seed via GT_X25519_KEY_FILE)
+    \\                  gt x25519-key <seed-file 32 raw bytes>
     \\
     \\Magnet clones bootstrap via GT_BOOTSTRAP (or --via). A magnet with
     \\x.gt.u=<publisher key> is cross-verified against that publisher's
@@ -421,6 +427,36 @@ fn pusherMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
     emit(io, stdout, "\n");
 }
 
+/// `gt x25519-key <32-byte-seed-file>` — prints the X25519 public key
+/// (64 hex) a capability swarm's shares file lists for that member.
+/// The file holds the member's raw ed25519 actor seed; the conversion
+/// is the contract's `X25519.KeyPair.fromEd25519`.
+fn x25519KeyMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
+    const io = init.io;
+    const stdout = Io.File.stdout();
+
+    const path = args.next() orelse failUsage(io, "usage: gt x25519-key <seed-file 32 raw bytes>");
+    const fs = Io.Dir.cwd();
+    const seed_file = fs.openFile(io, path, .{ .mode = .read_only }) catch {
+        return failUsage(io, "member seed file unreadable");
+    };
+    defer seed_file.close(io);
+    var rbuf: [64]u8 = undefined;
+    var reader = seed_file.reader(io, &rbuf);
+    var seed: [32]u8 = undefined;
+    reader.interface.readSliceAll(&seed) catch {
+        return failUsage(io, "member seed file truncated");
+    };
+    const kp = privacy.x25519FromEd25519Seed(&seed) catch {
+        return failUsage(io, "member seed unusable for X25519");
+    };
+    var pk = kp.public_key;
+    var hex_out: [64]u8 = undefined;
+    hex_encode64(&hex_out, &pk);
+    emit(io, stdout, &hex_out);
+    emit(io, stdout, "\n");
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -456,6 +492,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "pusher-key")) {
         return pusherMain(init, &args);
+    }
+    if (std.mem.eql(u8, cmd, "x25519-key")) {
+        return x25519KeyMain(init, &args);
     }
 
     if (std.mem.eql(u8, cmd, "daemon") or std.mem.eql(u8, cmd, "fetch")) {

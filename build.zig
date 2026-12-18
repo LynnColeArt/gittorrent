@@ -53,6 +53,18 @@ pub fn build(b: *std.Build) void {
     const helper_bin = b.addExecutable(.{ .name = "git-remote-gittorrent", .root_module = helper_main });
     b.installArtifact(helper_bin);
 
+    // The gittorrents:// capability scheme (M10, docs/PRIVATE-SWARMS.md)
+    // looks up the helper under its own scheme-derived name; the same
+    // core serves both schemes.
+    const helper_main_s = b.createModule(.{
+        .root_source_file = b.path("src/bin/git-remote-gittorrent.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    helper_main_s.addImport("core", core_mod);
+    const helper_bin_s = b.addExecutable(.{ .name = "git-remote-gittorrents", .root_module = helper_main_s });
+    b.installArtifact(helper_bin_s);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the gt CLI");
