@@ -134,12 +134,25 @@ mapped to a disposition. Items land in the milestone that fits them.
     concurrent load, fail-over between seeders, clean git-side failure
     on a broken stream — is covered above and in the profile/e2e
     suites.
-  - *Multi-peer downloads* — partially landed: interrupted transfers
-    fail cleanly (a broken stream aborts `index-pack --stdin` before
-    any object commits; the repo is left untouched), and fetch paths
-    fail over to the next seeder with a fresh full download.
-    *Still open:* coordinated concurrent retrieval from more than one
-    seeder (per-piece scheduling), and resume-after-interruption.
+  - *Multi-peer downloads* — **landed 2026-12-18** (commit `1351dc2`,
+    the M9 acceptance built for real): fetches spool to a persistent
+    `.part` file with a bencode sidecar (infohash + sizes + pinned
+    metainfo + verified bitmap), and the piece loop is a scheduler
+    instead of a stream — concurrent worker connections (up to
+    `max_fetch_peers = 4` distinct seeders per round) claim missing
+    pieces round-robin through the standard 16-deep block window and
+    commit sha1-verified pieces positionally into the spool. A dead,
+    stalled, or divergent seeder forfeits only its own claims; rounds
+    repeat while they make progress, so seeder loss mid-transfer
+    rotates to the next candidates. Interrupted fetches resume by
+    adopting the sidecar (matching infohash, sizes, metainfo, and
+    part-file length — any deviation degrades to a fresh start, never
+    to wrong data), and seeders must answer byte-identical metainfo or
+    are dropped as divergence. Both fetch paths (remote-helper `ask`
+    flow and magnet clones) share the orchestration. Test: a seeder
+    that dies after serving exactly one piece aborts the first sweep;
+    the second sweep adopts the spool and completes against a healthy
+    seeder; the spool then equals the pack byte for byte.
   - *Profile scaling* — landed: the shard chain raised to
     `max_shard_pages = 1024` (~1 KB items; tens of thousands of
     short-named repositories), and the

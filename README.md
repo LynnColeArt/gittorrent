@@ -6,7 +6,7 @@
 
 A native Zig implementation of [cjb/GitTorrent](https://github.com/cjb/GitTorrent) — "the decentralization of GitHub."
 
-`zig build test` · 25 tests · `zig build e2e` · real `git clone gittorrent://…` · tagged [`v0.1.0`](../../releases/tag/v0.1.0)
+`zig build test` · 41 tests · `zig build e2e` · real `git clone gittorrent://…` · tagged [`v0.1.0`](../../releases/tag/v0.1.0)
 
 </div>
 
@@ -181,7 +181,7 @@ Requires Zig 0.16.0 and Git 2.x.
 
 ```sh
 zig build                # gt, gittorrentd, git-remote-gittorrent
-zig build test          # 24 unit + integration tests
+zig build test          # 41 unit + integration tests
 zig build e2e           # real daemon, real git clone, privacy check
 zig build bench         # binary sizes, startup, idle RSS
 zig build release       # ReleaseFast binaries -> zig-out/release
