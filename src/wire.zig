@@ -251,6 +251,17 @@ pub const Conn = struct {
         self.write_buf = try self.alloc.alloc(u8, sock_buf_len);
         self.sock_reader = self.stream.reader(self.io, self.read_buf);
         self.sock_writer = self.stream.writer(self.io, self.write_buf);
+        // BitTorrent peers run request/response-heavy conversations; with
+        // Nagle enabled every round trip can stall on a delayed ACK (this
+        // dominated multi-piece pack transfers in the upstream bench).
+        // Upstream's bittorrent-swarm also sets noDelay on peer sockets.
+        // Best effort: peer transfer works without it.
+        posix.setsockopt(
+            self.stream.socket.handle,
+            posix.IPPROTO.TCP,
+            posix.TCP.NODELAY,
+            &std.mem.toBytes(@as(c_int, 1)),
+        ) catch {};
     }
 
     const sock_buf_len = 8192;
