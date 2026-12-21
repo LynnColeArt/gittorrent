@@ -29,6 +29,10 @@ with nothing central anywhere in the loop.
 git clone gittorrent://<40-char-user-key>/<repo>
 ```
 
+GitTorrent fetch, release magnets, and authorized pushes support SHA-1 and
+SHA-256 repositories. The publisher key and BitTorrent infohash stay 40 hex
+characters. Use matching Git object formats on both ends.
+
 ## Also: magnets
 
 A served repo can be handed out as a plain magnet URI — a frozen one

@@ -31,8 +31,8 @@ document designs exactly that unit.
 A **publication** is:
 
 1. A signed descriptor — bencode `{proto: "hubnot-publication",
-   ver: 1, repo: <name>, seq: <int>, updates: {<refname>: <40-hex
-   sha>...}}`, signed like every other ed25519 item in this codebase:
+   ver: 1, repo: <name>, seq: <int>, updates: {<refname>: <full Git
+   object ID>...}}`, signed like every other ed25519 item in this codebase:
    the signature covers `3:seqi<seq>e1:v<n>:<v>` over the canonical
    value bytes (bep44.seqValueBytes), and the wire item carries
    `{v, seq, key, sig}` explicitly so the receiver verifies exactly
@@ -111,7 +111,8 @@ pusher                                      seeder
    (`refs/heads/*`, `refs/tags/*`, `refs/hn/*` minus the
    publication-snapshot namespace) and shaped like git demands — no
    whitespace/control/`\x00`, no `..`, git check-ref-format subset,
-   matching Hubnot's own validator — and the pusher key is allowlisted.
+   matching Hubnot's own validator. The pusher key must be allowlisted
+   and every object ID must match the target repository's Git object format.
 2. **Pack gate** (streaming): budget respected, 16 KiB chunks, sha1 +
    size terminator verified against the streamed bytes; `git
    index-pack --stdin` consumes chunks as they arrive (the M9

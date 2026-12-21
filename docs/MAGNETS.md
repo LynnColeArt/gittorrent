@@ -54,6 +54,20 @@ a mutable-URL magnet without a resolver layer, and ours is the profile.
 (If a future design wants in-band mutable resolvers, BEP 44 is where
 that conversation starts — not by grinding infohashes.)
 
+### Git object formats
+
+Release and latest magnets support both SHA-1 and SHA-256 Git repositories.
+`x.gt.h` carries the complete Git object ID, so `gt magnet-clone` can initialize
+the corresponding repository format. `xt=urn:btih`, publisher keys, and
+BitTorrent piece hashes keep their existing formats.
+
+Live profile refs carry full object IDs too. The remote helper reports the
+repository's Git object format through Git's `object-format` helper option.
+SHA-1 repositories retain their existing peer-discovery keys. SHA-256
+repositories derive a 20-byte rendezvous key for the BitTorrent handshake;
+that key selects peers, while the subsequent request names the full Git
+object ID. Use updated seeders and helpers for SHA-256 repositories.
+
 ### Before any transfer
 
 `magnet-clone`'s integrity chain, in order:

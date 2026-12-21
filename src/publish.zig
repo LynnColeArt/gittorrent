@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const oid = @import("git_oid.zig");
 const wire = @import("wire.zig");
 const bencode = @import("bencode.zig");
 const hex = @import("hex.zig");
@@ -39,8 +40,8 @@ pub const Error = error{ OutOfMemory, BadDescriptor, BadSignature } || wire.Conn
 pub const Update = struct {
     /// Arena-owned refname (must satisfy `refnameAllowed`).
     refname: []const u8,
-    /// 40 lowercase hex chars pointing at a commit.
-    sha_hex: [40]u8,
+    /// Full Git object ID pointing at a commit.
+    sha_hex: []const u8,
 };
 
 pub const Descriptor = struct {
@@ -94,7 +95,7 @@ pub fn encodeValue(
     for (updates) |*u| {
         try update_kvs.append(arena, .{
             .key = try arena.dupe(u8, u.refname),
-            .val = .{ .str = try arena.dupe(u8, &u.sha_hex) },
+            .val = .{ .str = try arena.dupe(u8, u.sha_hex) },
         });
     }
     try kvs.append(arena, .{ .key = "updates", .val = .{ .dict = try update_kvs.toOwnedSlice(arena) } });
@@ -242,16 +243,10 @@ pub fn verifyItem(arena: std.mem.Allocator, item_bytes: []const u8) Error!Descri
 
     const updates = try arena.alloc(Update, ud.dict.len);
     for (ud.dict, 0..) |kv, i| {
-        if (kv.val != .str or kv.val.str.len != 40) return error.BadDescriptor;
-        var sha: [40]u8 = undefined;
-        for (kv.val.str, 0..) |c, j| {
-            // Lowercase only: the wire form of shas everywhere in this
-            // port is lowercase hex.
-            switch (c) {
-                '0'...'9', 'a'...'f' => sha[j] = c,
-                else => return error.BadDescriptor,
-            }
-        }
+        if (kv.val != .str) return error.BadDescriptor;
+        _ = oid.format(kv.val.str) catch return error.BadDescriptor;
+        for (kv.val.str) |byte| if (std.ascii.isUpper(byte)) return error.BadDescriptor;
+        const sha = try arena.dupe(u8, kv.val.str);
         const refname = try arena.dupe(u8, kv.key);
         if (!refnameAllowed(refname)) return error.BadDescriptor;
         updates[i] = .{ .refname = refname, .sha_hex = sha };
@@ -341,6 +336,21 @@ pub const Seeder = struct {
             session.reason = reasons.unknown_repo;
             return .refuse;
         };
+
+        const algorithm = packdriver.objectFormat(self.alloc, self.io, dir) catch {
+            arena_box.deinit();
+            self.alloc.destroy(arena_box);
+            session.reason = reasons.unknown_repo;
+            return .refuse;
+        };
+        for (desc.updates) |update| {
+            if (update.sha_hex.len != algorithm.width()) {
+                arena_box.deinit();
+                self.alloc.destroy(arena_box);
+                session.reason = "repository object format mismatch";
+                return .refuse;
+            }
+        }
 
         const state = self.alloc.create(State) catch {
             arena_box.deinit();
@@ -472,7 +482,7 @@ const State = struct {
 
         // Gate 3: every updated sha must resolve as a commit.
         for (s.updates) |*u| {
-            var rev_buf: [64]u8 = undefined;
+            var rev_buf: [80]u8 = undefined;
             const rev = std.fmt.bufPrint(&rev_buf, "{s}^{{commit}}", .{u.sha_hex}) catch {
                 s.setReason(reasons.missing_object);
                 return s.reason();
@@ -494,12 +504,12 @@ const State = struct {
             if (old) |o| {
                 // Fast-forward only, by design: a divergent history is
                 // a refusal, never an override.
-                if (!gitOk(self.io, self.alloc, &.{ "git", "-C", s.dir, "merge-base", "--is-ancestor", &o, &u.sha_hex })) {
+                if (!gitOk(self.io, self.alloc, &.{ "git", "-C", s.dir, "merge-base", "--is-ancestor", o.text(), u.sha_hex })) {
                     const line = std.fmt.bufPrint(&s.reason_buf, "non-fast-forward: {s}", .{u.refname}) catch reasons.non_fast_forward;
                     s.reason_len = @min(line.len, s.reason_buf.len);
                     return s.reason();
                 }
-                const line = std.fmt.allocPrint(arena, "update {s} {s} {s}\n", .{ u.refname, u.sha_hex, o }) catch {
+                const line = std.fmt.allocPrint(arena, "update {s} {s} {s}\n", .{ u.refname, u.sha_hex, o.text() }) catch {
                     s.setReason(reasons.ref_update_failed);
                     return s.reason();
                 };
@@ -562,17 +572,14 @@ fn gitOk(io: Io, alloc: std.mem.Allocator, argv: []const []const u8) bool {
 }
 
 /// `git rev-parse --verify <ref>`; null when the ref is absent.
-fn revParseRef(alloc: std.mem.Allocator, io: Io, dir: []const u8, refname: []const u8) ?[40]u8 {
+fn revParseRef(alloc: std.mem.Allocator, io: Io, dir: []const u8, refname: []const u8) ?oid.Id {
     const res = std.process.run(alloc, io, .{
         .argv = &.{ "git", "-C", dir, "rev-parse", "--verify", "--quiet", refname },
     }) catch return null;
     defer alloc.free(res.stdout);
     defer alloc.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) return null;
-    if (res.stdout.len < 40) return null;
-    var out: [40]u8 = undefined;
-    @memcpy(&out, res.stdout[0..40]);
-    return out;
+    return oid.Id.parse(std.mem.trimEnd(u8, res.stdout, "\r\n")) catch null;
 }
 
 /// Feeds `script` into `git -C <dir> update-ref --stdin`; true on
@@ -798,7 +805,7 @@ test "publication descriptor: verify, tamper rejection, refname rules" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var updates = [_]Update{.{ .refname = "refs/heads/main", .sha_hex = [_]u8{'a'} ** 40 }};
+    var updates = [_]Update{.{ .refname = "refs/heads/main", .sha_hex = &([_]u8{'a'} ** 40) }};
     const value = try encodeValue(arena, "srv", 3, &updates);
     var scratch: [sig_scratch_len]u8 = undefined;
     var pusher_seed: [32]u8 = [_]u8{7} ++ [_]u8{0} ** 31;
@@ -945,12 +952,12 @@ fn serveAccept(
 
 const dht_id_len = 20;
 
+
 test "publication: adoption over the real wire; refusals change nothing" {
     const io = testing.io;
     const alloc = testing.allocator;
     const fs = Io.Dir.cwd();
     const net = Io.net;
-
 
     // Fixture: a pristine seeder repo, a client copy with one new
     // commit, and the pack carrying it.
@@ -1012,8 +1019,8 @@ test "publication: adoption over the real wire; refusals change nothing" {
 
     var pack_file_buf: [128]u8 = undefined;
     const pack_path = try std.fmt.bufPrint(&pack_file_buf, "{s}/gt-push.pack", .{dir_name});
-    var wants = [_][40]u8{undefined};
-    @memcpy(&wants[0], &sha_b);
+    var wants = [_][]const u8{undefined};
+    wants[0] = &sha_b;
     {
         // Multi-want pack (one want here; slice 2 generalizes fully).
         const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch |e| {
@@ -1084,7 +1091,7 @@ test "publication: adoption over the real wire; refusals change nothing" {
     var req_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer req_arena_state.deinit();
 
-    var updates = [_]Update{.{ .refname = "refs/heads/main", .sha_hex = sha_b }};
+    var updates = [_]Update{.{ .refname = "refs/heads/main", .sha_hex = &sha_b }};
     const value = try encodeValue(arena, "srv", 11, &updates);
     var scratch: [sig_scratch_len]u8 = undefined;
     const signed = try signDescriptor(arena, &pusher_seed, 11, value, &scratch);
@@ -1130,7 +1137,7 @@ test "publication: adoption over the real wire; refusals change nothing" {
 
     // Non-fast-forward: pushing A (the old history) must be refused.
     {
-        var old_updates = [_]Update{.{ .refname = "refs/heads/main", .sha_hex = sha_a }};
+        var old_updates = [_]Update{.{ .refname = "refs/heads/main", .sha_hex = &sha_a }};
         const old_value = try encodeValue(arena, "srv", 12, &old_updates);
         const old_signed = try signDescriptor(arena, &pusher_seed, 12, old_value, &scratch);
         var pack_a_buf: [128]u8 = undefined;
@@ -1138,7 +1145,7 @@ test "publication: adoption over the real wire; refusals change nothing" {
         {
             const f = try fs.createFile(io, pack_a_path, .{ .truncate = true });
             defer f.close(io);
-            var wants_a = [_][40]u8{sha_a};
+            var wants_a = [_][]const u8{&sha_a};
             try packdriver.packToFileMulti(io, dirs.client, &wants_a, f);
         }
         const reader2 = try fs.openFile(io, pack_a_path, .{ .mode = .read_only });

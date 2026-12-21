@@ -32,6 +32,7 @@ const bencode = @import("bencode.zig");
 const profile_mod = @import("profile.zig");
 const publish_mod = @import("publish.zig");
 const bep44 = @import("bep44.zig");
+const oid = @import("git_oid.zig");
 const hex = @import("hex.zig");
 const packdriver = @import("packdriver.zig");
 
@@ -53,6 +54,7 @@ const PushLine = struct {
 
 pub const HelperError = dht_mod.RpcError || packdriver.DriverError || error{
     BadUrl,
+    ObjectFormatMismatch,
     BadBootstrap,
     UnknownRepo,
     NoPeers,
@@ -148,9 +150,9 @@ fn fetchSha(
     sha_hex: []const u8,
     git_dir_env: []const u8,
 ) (HelperError || FsError)!void {
-    if (sha_hex.len != hex_len) return error.BadUrl;
-    var sha20: [20]u8 = undefined;
-    hex.decodeBytes(&sha20, sha_hex) catch return error.BadUrl;
+    const id = oid.Id.parse(sha_hex) catch return error.BadUrl;
+    if (id.algorithm != try packdriver.objectFormat(alloc, io, ".")) return error.ObjectFormatMismatch;
+    const sha20 = id.rendezvous();
 
     // Discovery: get_peers under the commit hash. The fetch path only
     // needs a peer, not full iterative convergence: stop on values.
@@ -180,7 +182,7 @@ fn fetchSha(
     for (addrs[0..n_addrs]) |addr| {
         var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3000 }, addr, sha20) catch continue;
         defer conn.close();
-        pack_ih = wire.requestPackTorrent(&conn, sha_hex[0..hex_len]) catch |e| {
+        pack_ih = wire.requestPackTorrent(&conn, id.text()) catch |e| {
             var eb: [96]u8 = undefined;
             const line = std.fmt.bufPrint(&eb, "gt-helper: peer {d}.{d}.{d}.{d}:{d} failed: {any}\n", .{
                 addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3], addr.port, e,
@@ -242,6 +244,8 @@ pub fn runHelperMain(
     const kind = try parseUrl(url);
     const pusher_key_path: []const u8 = if (env_map.get("GT_PUSHER_KEY_FILE")) |v| v else "";
 
+    var report_format = false;
+
     // DHT node for the fetch path (created on demand).
     var node: ?*dht_mod.Dht = null;
     defer if (node) |n| {
@@ -302,11 +306,27 @@ pub fn runHelperMain(
             return;
         }
         if (std.mem.eql(u8, trimmed, "capabilities")) {
-            writeOut(stdout, io, "fetch\npush\n\n") catch return;
+            writeOut(stdout, io, "fetch\npush\nobject-format\n\n") catch return;
+            continue;
+        }
+        if (std.mem.eql(u8, trimmed, "option object-format") or std.mem.eql(u8, trimmed, "option object-format true")) {
+            report_format = true;
+            writeOut(stdout, io, "ok\n") catch return;
             continue;
         }
         if (std.mem.startsWith(u8, trimmed, "list")) {
             const refs = try listRefs(alloc, io, &arena_state, kind, bootstrap_raw, &node);
+            var format: ?oid.Format = null;
+            for (refs) |kv| {
+                if (kv.val != .str) return error.BadUrl;
+                const algorithm = oid.format(kv.val.str) catch return error.BadUrl;
+                if (format != null and format.? != algorithm) return error.ObjectFormatMismatch;
+                format = algorithm;
+            }
+            if (report_format) {
+                const algorithm = format orelse .sha1;
+                try writeOut(stdout, io, if (algorithm == .sha256) ":object-format sha256\n" else ":object-format sha1\n");
+            }
             for (refs) |kv| {
                 const out_line = try std.fmt.allocPrint(arena_state.allocator(), "{s} {s}\n", .{ kv.val.str, kv.key });
                 writeOut(stdout, io, out_line) catch return;
@@ -558,18 +578,21 @@ fn runPushBatch(
         };
         defer alloc.free(res.stdout);
         defer alloc.free(res.stderr);
-        if (res.term != .exited or res.term.exited != 0 or res.stdout.len < 40) {
+        const sha = std.mem.trimEnd(u8, res.stdout, "\r\n");
+        if (res.term != .exited or res.term.exited != 0) {
             try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "unresolvable source" });
             continue;
         }
-        var sha: [40]u8 = undefined;
-        @memcpy(&sha, res.stdout[0..40]);
+        _ = oid.format(sha) catch {
+            try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "unresolvable source" });
+            continue;
+        };
         switch (kind) {
             // Push makes sense only against a profile URL (nothing to
             // discover by under the git:// passthrough).
             .git => try statuses.append(arena, .{ .dst = p.dst, .ok = false, .why = "push needs a profile URL (gittorrent://<key>/<repo>)" }),
             .profile => {
-                try updates.append(arena, .{ .refname = try arena.dupe(u8, p.dst), .sha_hex = sha });
+                try updates.append(arena, .{ .refname = try arena.dupe(u8, p.dst), .sha_hex = try arena.dupe(u8, sha) });
                 try statuses.append(arena, .{ .dst = p.dst, .ok = true, .why = "" });
             },
         }
@@ -639,11 +662,11 @@ fn runPushBatch(
         writeOut(stdout, io, "\n\n") catch {};
         return;
     };
-    var want_arrays = try arena.alloc([40]u8, updates.items.len);
+    var want_arrays = try arena.alloc([]const u8, updates.items.len);
     var pack_len: usize = 0;
     {
         for (updates.items, 0..) |*u, i| {
-            @memcpy(&want_arrays[i], &u.sha_hex);
+            want_arrays[i] = u.sha_hex;
         }
         const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch {
             for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack staging failed", .{u.refname});
@@ -699,9 +722,9 @@ fn runPushBatch(
     var probe: usize = 0;
     for (refs) |kv| {
         if (probe >= 6 or candidates.items.len >= 8) break;
-        if (kv.val != .str or kv.val.str.len != hex_len) continue;
-        var sha20: [20]u8 = undefined;
-        hex.decodeBytes20(&sha20, kv.val.str[0..40]) catch continue;
+        if (kv.val != .str) continue;
+        const id = oid.Id.parse(kv.val.str) catch continue;
+        const sha20 = id.rendezvous();
         const res = node.getPeers(sha20, true) catch continue;
         defer node.freeResult(res);
         for (res.peers) |peer| {
@@ -747,6 +770,8 @@ fn runPushBatch(
                     }
                 }
                 writeOut(stdout, io, "\n\n") catch {};
+
+
                 return;
             },
             .refused => |why| {
@@ -770,5 +795,3 @@ fn runPushBatch(
     }
     writeOut(stdout, io, "\n\n") catch {};
 }
-
-

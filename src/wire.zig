@@ -8,7 +8,7 @@
 //!     upstream's `-WW` client code.
 //!   - The `ut_gittorrent` extension (name `ut_gittorrent` in the BEP 10
 //!     `m` map) sends payloads shaped `d10:gittorrent d<key> <value> e e`:
-//!       ask:          {gittorrent: {sha: <40-char lowercase hex>}}
+//!       ask:          {gittorrent: {sha: <full Git object ID>}}
 //!       sendTorrent:  {gittorrent: {infoHash: <40-char hex>}}   (M6)
 //!     Both sides are byte strings of ASCII hex, not raw bytes. Git
 //!     hashes travel as hex for compatibility with upstream's JSON-ish
@@ -87,7 +87,7 @@ pub const ConnError = net.IpAddress.ConnectError || bencode.EncodeError || std.m
     NoPeers,
 };
 
-/// Git commit SHA in GitTorrent's wire form: 40 lowercase hex chars.
+/// A 20-byte BitTorrent identifier or legacy pack stream checksum in hex.
 pub fn hexEncode(out: *[hex_len]u8, raw: *const [id_len]u8) void {
     hex.encodeBytes20(out, raw);
 }
@@ -175,8 +175,8 @@ fn hexValue(arena: std.mem.Allocator, hex_str: *const [hex_len]u8) bencode.Encod
     return .{ .str = try arena.dupe(u8, hex_str) };
 }
 
-pub fn askPayload(arena: std.mem.Allocator, sha_hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
-    return gittorrentEnvelope(arena, "sha", try hexValue(arena, sha_hex));
+pub fn askPayload(arena: std.mem.Allocator, sha_hex: []const u8) bencode.EncodeError!bencode.Value {
+    return gittorrentEnvelope(arena, "sha", .{ .str = try arena.dupe(u8, sha_hex) });
 }
 
 pub fn sendTorrentPayload(arena: std.mem.Allocator, infohash_hex: *const [hex_len]u8) bencode.EncodeError!bencode.Value {
@@ -656,12 +656,12 @@ pub const PackSource = struct {
     /// streams pieces from disk has no pack buffer to hand back, and
     /// answering `ask` with `sendTorrent` is wire-compatible with every
     /// BEP 10 peer we actually interop with.
-    packFor: ?*const fn (ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?[]const u8 = null,
+    packFor: ?*const fn (ctx: *anyopaque, sha_hex: []const u8) ?[]const u8 = null,
     /// When present and non-null for a sha, an `ask` is answered with
     /// `sendTorrent` and the packfile travels as a real torrent; the
     /// v0.x direct pack stream remains the fallback for peers that
     /// predate it or when the seeder has no metainfo.
-    torrentFor: ?*const fn (ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?TorrentHandle = null,
+    torrentFor: ?*const fn (ctx: *anyopaque, sha_hex: []const u8) ?TorrentHandle = null,
     /// Push policy (docs/PUSH-PATH.md). Null — the default — means
     /// this seeder has no write side at all: a `push` message is
     /// dropped like any unknown key. When non-null, the callback is
@@ -723,12 +723,11 @@ pub fn serveConn(self: *Conn, source: PackSource) ConnError!void {
         const dict = bencode.decode(arena, f.payload[1..]) catch return;
         const envelope = dictGet(dict, "gittorrent") orelse return;
         if (dictStr(envelope, "sha")) |sha_hex| {
-            var sha20: [id_len]u8 = undefined;
-            hexDecode(&sha20, sha_hex) catch return;
+            _ = @import("git_oid.zig").format(sha_hex) catch return;
             // M6: when the source carries metainfo, answer sendTorrent
             // and let the fetcher run the piece engine.
             if (source.torrentFor) |tf| {
-                if (tf(source.ctx, sha_hex[0..hex_len])) |t| {
+                if (tf(source.ctx, sha_hex)) |t| {
                     const env = try gittorrentEnvelope(arena, "infoHash", .{ .str = try arena.dupe(u8, &t.infohash_hex) });
                     try self.sendGittorrent(arena, env);
                     // Upstream closes the discovery channel here: the
@@ -741,7 +740,7 @@ pub fn serveConn(self: *Conn, source: PackSource) ConnError!void {
             // The direct pack path exists only where a seeder keeps
             // pack bytes (tests, embedding callers); a torrent-only
             // seeder never reaches it.
-            const pack = (if (source.packFor) |pf| pf(source.ctx, sha_hex[0..hex_len]) else null) orelse return; // unknown sha: drop (upstream ignores too)
+            const pack = (if (source.packFor) |pf| pf(source.ctx, sha_hex) else null) orelse return; // unknown sha: drop (upstream ignores too)
             try streamPack(self, pack);
         }
         if (dictGet(envelope, "push")) |push_val| {
@@ -841,7 +840,7 @@ fn streamPack(self: *Conn, pack: []const u8) ConnError!void {
 /// direct pack stream (nothing to point a magnet at).
 pub fn requestPackTorrent(
     self: *Conn,
-    sha_hex: *const [hex_len]u8,
+    sha_hex: []const u8,
 ) (ConnError || error{NotATorrent})![id_len]u8 {
     var arena_state = std.heap.ArenaAllocator.init(self.alloc);
     defer arena_state.deinit();
@@ -895,7 +894,7 @@ pub const PackSink = struct {
 /// packs are bounded by metainfo (and disk), not by this process's RAM.
 pub fn requestPackInto(
     self: *Conn,
-    sha_hex: *const [hex_len]u8,
+    sha_hex: []const u8,
     sink: PackSink,
 ) ConnError!?PackEnd {
     var arena_state = std.heap.ArenaAllocator.init(self.alloc);
@@ -976,7 +975,7 @@ pub fn requestPackInto(
 
 pub fn requestPack(
     self: *Conn,
-    sha_hex: *const [hex_len]u8,
+    sha_hex: []const u8,
     out: *std.ArrayList(u8),
 ) ConnError!void {
     const Ctx = struct {
@@ -1064,7 +1063,7 @@ const SrcCtx = struct {
     calls: usize = 0,
 };
 
-fn srcPackFor(ctx: *anyopaque, sha_hex: *const [hex_len]u8) ?[]const u8 {
+fn srcPackFor(ctx: *anyopaque, sha_hex: []const u8) ?[]const u8 {
     const self: *SrcCtx = @ptrCast(@alignCast(ctx));
     // The test asks for one specific commit; hash strings arrive as
     // ASCII hex, so decode before comparing raw bytes.
@@ -1769,8 +1768,8 @@ pub fn torrentDownloadIntoStream(
 /// acceptance: concurrent retrieval from more than one seeder, seeder
 /// loss recovered, interrupted transfers resumed).
 /// ---------------------------------------------------------------------------
-
 /// Sends `interested` + `requestMeta`, consuming unchoke/bitfield/etc.,
+
 /// and returns the first `torrentMeta` reply's metainfo bytes — dupe
 /// owned by `conn.alloc`. `null` means the peer refuses or deviates.
 fn torrentMetaExchange(conn: *Conn, timeout_ms: u64) ConnError!?[]u8 {
@@ -2403,8 +2402,8 @@ fn torrentLimitedServeFor(
             }
             _ = arena_state.reset(.retain_capacity);
         }
-
     }
+
 }
 
 test "pack torrent: multi-peer fetch fails over and resumes from the spool" {
@@ -2504,8 +2503,8 @@ const fetch_default_state_suffix = ".gtstate";
 /// Test sources for serveTorrentConn. The memory variant borrows a
 /// fixture buffer; the file variant preads from a real temp file, the
 /// exact path the daemon takes.
-
 const TorrentTestSrc = struct {
+
     bytes: []const u8,
     info_bencoded: []const u8,
 

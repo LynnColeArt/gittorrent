@@ -24,6 +24,7 @@ const Io = std.Io;
 const net = std.Io.net;
 const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
+const oid = @import("git_oid.zig");
 const hex = @import("hex.zig");
 const bencode = @import("bencode.zig");
 const bep44 = @import("bep44.zig");
@@ -65,14 +66,14 @@ pub const Daemon = struct {
     opts: Options,
     dht: dht_mod.Dht,
     server: net.Server,
-    /// Announced HEAD shas (40 hex chars) -> repo dir, both owned.
-    announced: std.AutoHashMapUnmanaged([40]u8, []u8) = .empty,
+    /// Announced Git object IDs -> repo dir, both owned.
+    announced: std.AutoHashMapUnmanaged(oid.Id, []u8) = .empty,
     /// Disk-backed pack cache; single-threaded accept loop owns it
     /// (the re-announce thread only reads under the mutex).
     cache: std.ArrayList(CacheEntry) = .empty,
     /// Shas that came from tag refs: their cached packs are pinned
     /// (not FIFO-evicted) so release magnets keep finding a seeder.
-    tag_shas: std.AutoHashMapUnmanaged([40]u8, void) = .empty,
+    tag_shas: std.AutoHashMapUnmanaged(oid.Id, void) = .empty,
     /// Guards the shared maps (announced, tag_shas, cache) between the
     /// serve threads and the periodic re-announce/rescan thread.
     mu: Io.Mutex = .init,
@@ -144,7 +145,7 @@ pub const Daemon = struct {
 /// Mutations happen exclusively under d.mu; readers (serve threads)
 /// copy what they need while holding it.
 const CacheEntry = struct {
-    sha_hex: [40]u8,
+    object_id: oid.Id,
     path: []u8,
     total_len: usize,
     meta: ?metainfo_mod.Metainfo = null,
@@ -295,25 +296,21 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
             // profile honestly multi-ref. Upstream stopped at heads;
             // the profile map is refname-keyed either way, so old
             // consumers read it without caring.
-            var sha20: [20]u8 = undefined;
-            hex.decodeBytes20(&sha20, ref.sha_hex[0..40]) catch continue;
-            const own_peer = ownPeerPortOf(d);
-            _ = d.dht.announcePeer(sha20, own_peer) catch 0;
-            var hex40: [40]u8 = undefined;
-            @memcpy(&hex40, ref.sha_hex);
+            const object_id = oid.Id.parse(ref.sha_hex) catch continue;
+            _ = d.dht.announcePeer(object_id.rendezvous(), ownPeerPortOf(d)) catch 0;
             d.mu.lockUncancelable(d.io);
             defer d.mu.unlock(d.io);
-            if (!d.announced.contains(hex40)) {
+            if (!d.announced.contains(object_id)) {
                 const dir_copy = try d.alloc.dupe(u8, repo_dir);
                 errdefer d.alloc.free(dir_copy);
-                try d.announced.put(d.alloc, hex40, dir_copy);
+                try d.announced.put(d.alloc, object_id, dir_copy);
                 announced_n += 1;
             }
             // Tag-seeded packs must stay seedable past the FIFO:
             // release magnets are only honest if the release keeps
             // seeding.
             if (std.mem.startsWith(u8, ref.name, "refs/tags/")) {
-                try d.tag_shas.put(d.alloc, hex40, {});
+                try d.tag_shas.put(d.alloc, object_id, {});
             }
         }
         // Profile entry for this repo (name = basename of the dir).
@@ -401,9 +398,8 @@ fn pushAdopted(seeder: *publish_mod.Seeder, updates: []const publish_mod.Update)
     const d: *Daemon = @ptrCast(@alignCast(seeder.resolver.ctx));
     const own_peer = ownPeerPortOf(d);
     for (updates) |*u| {
-        var sha20: [20]u8 = undefined;
-        hex.decodeBytes20(&sha20, &u.sha_hex) catch continue;
-        _ = d.dht.announcePeer(sha20, own_peer) catch 0;
+        const object_id = oid.Id.parse(u.sha_hex) catch continue;
+        _ = d.dht.announcePeer(object_id.rendezvous(), own_peer) catch 0;
     }
     _ = scanAndAnnounce(d) catch 0;
 }
@@ -432,29 +428,29 @@ pub fn run(d: *Daemon, bootstraps: []const dht_mod.Addr) !void {
 /// multi-GB `git pack-objects` must not stall serving or announcing);
 /// `build_mu` only serializes them, lock order build_mu -> mu. Returns
 /// whether an entry is cached afterwards.
-fn ensureCachedPack(d: *Daemon, sha_hex: *const [40]u8) bool {
+fn ensureCachedPack(d: *Daemon, object_id: oid.Id) bool {
     const cached = struct {
-        fn check(dd: *Daemon, sha: *const [40]u8) bool {
+        fn check(dd: *Daemon, id: oid.Id) bool {
             dd.mu.lockUncancelable(dd.io);
             defer dd.mu.unlock(dd.io);
             for (dd.cache.items) |*entry| {
-                if (std.mem.eql(u8, &entry.sha_hex, sha)) return true;
+                if (std.meta.eql(entry.object_id, id)) return true;
             }
             return false;
         }
     }.check;
-    if (cached(d, sha_hex)) return true;
+    if (cached(d, object_id)) return true;
     const repo_dir = blk: {
         d.mu.lockUncancelable(d.io);
         defer d.mu.unlock(d.io);
-        break :blk d.announced.get(sha_hex.*) orelse return false;
+        break :blk d.announced.get(object_id) orelse return false;
     };
     d.build_mu.lockUncancelable(d.io);
     defer d.build_mu.unlock(d.io);
     // Re-check: another cold ask built it while we queued.
-    if (cached(d, sha_hex)) return true;
-    buildPackEntry(d, repo_dir, sha_hex) catch return false;
-    return cached(d, sha_hex);
+    if (cached(d, object_id)) return true;
+    buildPackEntry(d, repo_dir, object_id) catch return false;
+    return cached(d, object_id);
 }
 
 const BuildError = error{
@@ -469,7 +465,8 @@ const BuildError = error{
 /// time. Any failure removes the partial file (a rebuilt pack is
 /// always generated fresh; a cache file is never trusted from an
 /// earlier attempt).
-fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) BuildError!void {
+fn buildPackEntry(d: *Daemon, repo_dir: []const u8, object_id: oid.Id) BuildError!void {
+    const sha_hex = object_id.text();
     const fs = Dir.cwd();
     const path = std.fmt.allocPrint(d.alloc, "{s}/gt-{s}.pack", .{ d.opts.pack_cache_dir, sha_hex }) catch return error.OutOfMemory;
     errdefer {
@@ -504,7 +501,7 @@ fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) Buil
             // stay; the pinned set is bounded by the repo's tag count.
             var victim: ?usize = null;
             for (d.cache.items, 0..) |*entry, i| {
-                if (!d.tag_shas.contains(entry.sha_hex)) {
+                if (!d.tag_shas.contains(entry.object_id)) {
                     victim = i;
                     break;
                 }
@@ -522,7 +519,7 @@ fn buildPackEntry(d: *Daemon, repo_dir: []const u8, sha_hex: *const [40]u8) Buil
         }
 
         d.cache.append(d.alloc, .{
-            .sha_hex = sha_hex.*,
+            .object_id = object_id,
             .path = path,
             .total_len = total_len,
             .meta = meta,
@@ -606,13 +603,14 @@ fn torrentSourceForInfohash(ctx: *anyopaque, infohash: *const [20]u8) ?wire.Torr
 /// (disk-backed), answers with the pack torrent's infohash. The build
 /// runs off mu (this thread may block for minutes on a cold big-pack
 /// build); the meta read after it is a locked, by-value lookup.
-fn torrentForSha(ctx: *anyopaque, sha_hex: *const [40]u8) ?wire.TorrentHandle {
+fn torrentForSha(ctx: *anyopaque, sha_hex: []const u8) ?wire.TorrentHandle {
     const d: *Daemon = @ptrCast(@alignCast(ctx));
-    if (!ensureCachedPack(d, sha_hex)) return null;
+    const object_id = oid.Id.parse(sha_hex) catch return null;
+    if (!ensureCachedPack(d, object_id)) return null;
     d.mu.lockUncancelable(d.io);
     defer d.mu.unlock(d.io);
     for (d.cache.items) |*entry| {
-        if (std.mem.eql(u8, &entry.sha_hex, sha_hex)) {
+        if (std.meta.eql(entry.object_id, object_id)) {
             const m = entry.meta orelse return null;
             var ih_hex: [40]u8 = undefined;
             hex.encodeBytes20(&ih_hex, &m.infohash);

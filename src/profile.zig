@@ -2,7 +2,7 @@
 //! value cap (see src/bep44.zig for the scheme's rationale).
 //!
 //! Shard value shape (bencoded, port-native):
-//!   {shard: <int>, repositories: {<repo>: {<ref>: <40-char hex sha>}},
+//!   {shard: <int>, repositories: {<repo>: {<ref>: <full Git object ID>}},
 //!    next: <40-char hex of the next shard's item key, optional>}
 //!
 //! The chain starts at shard 0 (`sha1(HKDF-derived pubkey 0)`). Every
@@ -22,7 +22,7 @@ const hex_len = 40;
 
 pub const RefEntry = struct {
     name: []const u8,
-    /// 40 lowercase hex chars, as upstream's profiles spell them.
+    /// Full Git object ID in hexadecimal.
     sha_hex: []const u8,
 };
 
@@ -203,7 +203,7 @@ pub fn publishProfile(
     for (repos) |repo| {
         var refs: std.ArrayList(bencode.KV) = .empty;
         for (repo.refs) |ref| {
-            if (ref.sha_hex.len != hex_len) return error.CorruptPeerValue;
+            _ = @import("git_oid.zig").format(ref.sha_hex) catch return error.CorruptPeerValue;
             try refs.append(arena, .{
                 .key = try arena.dupe(u8, ref.name),
                 .val = .{ .str = try arena.dupe(u8, ref.sha_hex) },
@@ -434,8 +434,8 @@ test "two nodes: sharded profile publish, fetch, and seq persistence" {
     for (0..60) |i| {
         name_bufs[i] = undefined;
         const name = try std.fmt.bufPrint(&name_bufs[i], "repo-{d:0>3}", .{i});
-        sha_bufs[i][0] = [_]u8{0} ** 40;
-        sha_bufs[i][1] = [_]u8{1} ** 40;
+        sha_bufs[i][0] = [_]u8{'0'} ** 40;
+        sha_bufs[i][1] = [_]u8{'1'} ** 40;
         refs_bufs[i] = [_]RefEntry{
             .{ .name = "heads/master", .sha_hex = &sha_bufs[i][0] },
             .{ .name = "refs/tags/v1", .sha_hex = &sha_bufs[i][1] },
@@ -521,7 +521,7 @@ test "two nodes: 1000-repository profile publishes and fetches completely" {
     for (0..n_repos) |i| {
         names[i] = undefined;
         const name = try std.fmt.bufPrint(&names[i], "repo-{d:0>4}", .{i});
-        shas[i][0] = [_]u8{0} ** 40;
+        shas[i][0] = [_]u8{'0'} ** 40;
         refs[i] = [_]RefEntry{.{ .name = "heads/master", .sha_hex = &shas[i][0] }};
         repos[i] = .{ .name = name, .refs = &refs[i] };
     }
@@ -602,12 +602,12 @@ test "two nodes: actor-keyed profile resolves from the public key alone" {
     var repos: [60]RepoEntry = undefined;
     var name_bufs: [60][12]u8 = undefined;
     var refs_bufs: [60][2]RefEntry = undefined;
-    var sha_bufs: [60][2][40]u8 = undefined;
+    var sha_bufs: [60][2][64]u8 = undefined;
     for (0..60) |i| {
         name_bufs[i] = undefined;
         const name = try std.fmt.bufPrint(&name_bufs[i], "repo-{d:0>3}", .{i});
-        sha_bufs[i][0] = [_]u8{2} ** 40;
-        sha_bufs[i][1] = [_]u8{3} ** 40;
+        sha_bufs[i][0] = [_]u8{'2'} ** 64;
+        sha_bufs[i][1] = [_]u8{'3'} ** 64;
         refs_bufs[i] = [_]RefEntry{
             .{ .name = "refs/heads/main", .sha_hex = &sha_bufs[i][0] },
             .{ .name = "refs/hn/actors/x", .sha_hex = &sha_bufs[i][1] },

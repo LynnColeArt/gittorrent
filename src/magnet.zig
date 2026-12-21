@@ -36,6 +36,7 @@ const bencode = @import("bencode.zig");
 const dht_mod = @import("dht.zig");
 const wire = @import("wire.zig");
 const packdriver = @import("packdriver.zig");
+const oid = @import("git_oid.zig");
 const hex = @import("hex.zig");
 const helper = @import("helper.zig");
 
@@ -67,7 +68,7 @@ pub fn build(
     opts: struct {
         repo: []const u8,
         refname: []const u8,
-        head_hex: ?*const [hex_len]u8,
+        head_hex: ?[]const u8,
         user_key_hex: ?*const [hex_len]u8,
         display: ?[]const u8 = null,
     },
@@ -96,7 +97,7 @@ pub const Params = struct {
     infohash_hex: [hex_len]u8,
     publisher_hex: ?[hex_len]u8 = null,
     repo: ?[]const u8 = null,
-    head_hex: ?[hex_len]u8 = null,
+    head_hex: ?[]const u8 = null,
     refname: ?[]const u8 = null,
     /// Direct peer hints (`x.pe=<host>:port`). DHT peers win; these are
     /// fallbacks.
@@ -144,13 +145,9 @@ pub fn parse(arena: std.mem.Allocator, uri: []const u8) MagnetError!Params {
         } else if (std.mem.eql(u8, key, "x.gt.r")) {
             params.repo = try percentDecode(arena, value);
         } else if (std.mem.eql(u8, key, "x.gt.h")) {
-            if (value.len != hex_len) return error.BadMagnet;
-            var h: [hex_len]u8 = undefined;
-            for (value, 0..) |c, i| {
-                if (!hex.isHexChar(c)) return error.BadMagnet;
-                h[i] = c;
-            }
-            params.head_hex = h;
+            if (params.head_hex != null) return error.BadMagnet;
+            _ = oid.format(value) catch return error.BadMagnet;
+            params.head_hex = try std.ascii.allocLowerString(arena, value);
         } else if (std.mem.eql(u8, key, "x.gt.b")) {
             params.refname = try percentDecode(arena, value);
         } else if (std.mem.eql(u8, key, "x.pe")) {
@@ -163,10 +160,10 @@ pub fn parse(arena: std.mem.Allocator, uri: []const u8) MagnetError!Params {
 }
 
 /// 40 hex characters -> 20 bytes. False on a non-hex character.
-
 fn appendEncoded(arena: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) error{OutOfMemory}!void {
     for (raw) |c| {
         const unreserved = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+
             (c >= '0' and c <= '9') or c == '-' or c == '.' or c == '_' or c == '~';
         if (unreserved) {
             try out.append(arena, c);
@@ -203,7 +200,7 @@ pub const PublishResult = struct {
     /// Arena-owned; print and hand out.
     magnet: []const u8,
     infohash_hex: [hex_len]u8,
-    head_hex: [hex_len]u8,
+    head_hex: []const u8,
     refname: []const u8, // arena-owned
 };
 
@@ -237,9 +234,9 @@ pub fn publish(
     // caller cannot distinguish better from outside anyway.
     const refs = helper.resolveProfileRepo(node, arena, user_key_hex, repo) catch return error.NoValue;
     const chosen = pickRef(refs, want_ref) orelse return error.NoValue;
-    if (chosen.val != .str or chosen.val.str.len != hex_len) return error.NoValue;
-    var head_hex: [hex_len]u8 = undefined;
-    @memcpy(&head_hex, chosen.val.str);
+    if (chosen.val != .str) return error.NoValue;
+    const id = oid.Id.parse(chosen.val.str) catch return error.NoValue;
+    const head_hex = try arena.dupe(u8, id.text());
     // A magnet clone checks out a branch or a tag. "HEAD" alone cannot
     // be symbolic-ref'd (HEAD -> HEAD is a loop), so prefer a branch
     // that points at the same commit; HEAD falls through to a detached
@@ -247,18 +244,15 @@ pub fn publish(
     const refname: []const u8 = blk: {
         if (!std.mem.eql(u8, chosen.key, "HEAD")) break :blk chosen.key;
         for (refs) |kv| {
-            if (kv.val != .str or kv.val.str.len != hex_len) continue;
-            if (std.mem.eql(u8, kv.val.str, &head_hex) and std.mem.startsWith(u8, kv.key, "refs/heads/")) {
+            if (kv.val != .str or kv.val.str.len != head_hex.len) continue;
+            if (std.mem.eql(u8, kv.val.str, head_hex) and std.mem.startsWith(u8, kv.key, "refs/heads/")) {
                 break :blk kv.key;
             }
         }
         break :blk chosen.key;
     };
 
-    var sha20: [id_len]u8 = undefined;
-    var sha_hex: [hex_len]u8 = undefined;
-    @memcpy(&sha_hex, &head_hex);
-    hex.decodeBytes20(&sha20, &head_hex) catch return error.NoValue;
+    const sha20 = id.rendezvous();
 
     // Ask the seeder for the pack torrent's infohash. This also makes
     // the daemon build, cache, and announce the pack, so the printed
@@ -271,7 +265,7 @@ pub fn publish(
         const dest = dht_mod.Addr{ .ip = peer.addr.ip, .port = peer.addr.port };
         var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3_000 }, dest, sha20) catch continue;
         defer conn.close();
-        pack_ih = wire.requestPackTorrent(&conn, &sha_hex) catch |e| {
+        pack_ih = wire.requestPackTorrent(&conn, head_hex) catch |e| {
             if (e == error.NotATorrent) return error.NotATorrent;
             continue;
         };
@@ -286,7 +280,7 @@ pub fn publish(
     const magnet = try build(arena, &ih_hex, .{
         .repo = repo,
         .refname = refname,
-        .head_hex = &head_hex,
+        .head_hex = head_hex,
         .user_key_hex = user_key_hex,
         .display = display,
     });
@@ -322,7 +316,7 @@ pub const CloneOutcome = struct {
     /// repo + commit. Without x.gt.u this stays false (unverified
     /// publisher; bytes are still git-integrity-checked).
     publisher_verified: bool,
-    head_hex: ?[hex_len]u8,
+    head_hex: ?[]const u8,
     refname: ?[]const u8,
 };
 
@@ -363,8 +357,8 @@ pub fn cloneFromMagnet(
         var present = false;
         if (params.head_hex) |head| {
             for (refs) |kv| {
-                if (kv.val != .str or kv.val.str.len != hex_len) continue;
-                if (std.mem.eql(u8, kv.val.str, &head)) {
+                if (kv.val != .str or kv.val.str.len != head.len) continue;
+                if (std.mem.eql(u8, kv.val.str, head)) {
                     present = true;
                     break;
                 }
@@ -384,28 +378,30 @@ pub fn cloneFromMagnet(
         const fs = Io.Dir.cwd();
         fs.createDirPath(io, target_dir) catch return error.Io;
     }
-    try runPlainGit(alloc, io, &.{ "init", "-q", target_dir });
+    const algorithm = if (params.head_hex) |head| oid.format(head) catch return error.BadMagnet else .sha1;
+    const format_arg = try std.fmt.allocPrint(arena, "--object-format={s}", .{@tagName(algorithm)});
+    try runPlainGit(alloc, io, &.{ "init", "-q", format_arg, target_dir });
     try fetchPackMagnet(alloc, io, node, arena, params, target_dir);
 
-    var head_out: ?[hex_len]u8 = null;
+    var head_out: ?[]const u8 = null;
     if (params.head_hex) |head| {
         const refname = params.refname orelse "refs/heads/main";
-        var rev_buf: [64]u8 = undefined;
-        const rev = std.fmt.bufPrint(&rev_buf, "{s}^{{commit}}", .{&head}) catch return error.BadMagnet;
+        var rev_buf: [80]u8 = undefined;
+        const rev = std.fmt.bufPrint(&rev_buf, "{s}^{{commit}}", .{head}) catch return error.BadMagnet;
         if (std.mem.startsWith(u8, refname, "refs/heads/")) {
             // Branch: set the branch, point HEAD at it, materialize the
             // work tree.
-            try runGit(alloc, io, target_dir, &.{ "update-ref", refname, &head });
+            try runGit(alloc, io, target_dir, &.{ "update-ref", refname, head });
             try runGit(alloc, io, target_dir, &.{ "symbolic-ref", "HEAD", refname });
             try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "-f" });
         } else if (std.mem.eql(u8, refname, "HEAD")) {
             // Unknown branch layout: detached checkout only. update-ref
             // on HEAD would loop the symbolic ref.
-            try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "--detach", &head });
+            try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "--detach", head });
         } else {
             // Tag (or any non-branch ref): record it, detached checkout.
-            try runGit(alloc, io, target_dir, &.{ "update-ref", refname, &head });
-            try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "--detach", &head });
+            try runGit(alloc, io, target_dir, &.{ "update-ref", refname, head });
+            try runGit(alloc, io, target_dir, &.{ "checkout", "-q", "--detach", head });
         }
         // Integrity gate: the announced commit must actually resolve.
         try runGit(alloc, io, target_dir, &.{ "rev-parse", "-q", "--verify", rev });

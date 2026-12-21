@@ -98,7 +98,7 @@ fn magnetMain(init: std.process.Init, cmd: []const u8, args: *std.process.Args.I
             emit(io, stderr, "gt: magnet-clone ok (publisher unverified; bytes git-checked, origin anonymous)\n");
         }
         if (outcome.head_hex) |h| {
-            var buf: [96]u8 = undefined;
+            var buf: [8192]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "gt: head {s} at {s}\n", .{
                 outcome.refname orelse "?", h[0..],
             }) catch "";

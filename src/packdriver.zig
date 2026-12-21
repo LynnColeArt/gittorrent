@@ -14,7 +14,7 @@ const Io = std.Io;
 
 pub const max_lsremote_ref: usize = 4096;
 
-const hex_len = 40;
+const oid = @import("git_oid.zig");
 
 pub const Ref = struct {
     name: []u8,
@@ -56,7 +56,7 @@ pub fn lsRemote(
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
         const sha = line[0..tab];
         const name = line[tab + 1 ..];
-        if (sha.len != 40) continue;
+        _ = oid.format(sha) catch continue;
         const name_copy = try alloc.dupe(u8, name);
         errdefer alloc.free(name_copy);
         const sha_copy = try alloc.dupe(u8, sha);
@@ -64,6 +64,16 @@ pub fn lsRemote(
         try refs.append(alloc, .{ .name = name_copy, .sha_hex = sha_copy });
     }
     return refs.toOwnedSlice(alloc);
+}
+
+pub fn objectFormat(alloc: std.mem.Allocator, io: Io, dir: []const u8) DriverError!oid.Format {
+    const res = try std.process.run(alloc, io, .{
+        .argv = &.{ "git", "-C", dir, "rev-parse", "--show-object-format" },
+    });
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    try checkTerm(res.term);
+    return std.meta.stringToEnum(oid.Format, std.mem.trimEnd(u8, res.stdout, "\r\n")) orelse error.GitFailed;
 }
 
 fn checkTerm(term: std.process.Child.Term) DriverError!void {
@@ -83,9 +93,10 @@ fn checkTerm(term: std.process.Child.Term) DriverError!void {
 pub fn packToFile(
     io: Io,
     repo_dir: []const u8,
-    want_hex_bytes: *const [hex_len]u8,
+    want_hex_bytes: []const u8,
     out: Io.File,
 ) DriverError!void {
+    _ = oid.format(want_hex_bytes) catch return error.GitFailed;
     var child = try std.process.spawn(io, .{
         .argv = &.{ "git", "-C", repo_dir, "pack-objects", "--stdout", "--revs", "--quiet" },
         .stdin = .pipe,
@@ -114,9 +125,10 @@ pub fn packToFile(
 pub fn packToFileMulti(
     io: Io,
     repo_dir: []const u8,
-    wants: []const [40]u8,
+    wants: []const []const u8,
     out: Io.File,
 ) DriverError!void {
+    for (wants) |want| _ = oid.format(want) catch return error.GitFailed;
     var child = try std.process.spawn(io, .{
         .argv = &.{ "git", "-C", repo_dir, "pack-objects", "--stdout", "--revs", "--quiet" },
         .stdin = .pipe,
@@ -126,7 +138,7 @@ pub fn packToFileMulti(
     {
         var wbuf: [256]u8 = undefined;
         var w = child.stdin.?.writer(io, &wbuf);
-        for (wants) |*want| {
+        for (wants) |want| {
             w.interface.writeAll(want) catch return error.Io;
             w.interface.writeAll("\n") catch return error.Io;
         }
