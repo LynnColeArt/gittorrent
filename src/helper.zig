@@ -495,7 +495,7 @@ pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootst
 // ---------------------------------------------------------------------------
 
 fn writePushStatus(file: Io.File, io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
-    const line = std.fmt.allocPrint(arena, fmt, args) catch return;
+    const line = std.fmt.allocPrint(arena, fmt ++ "\n", args) catch return;
     writeOut(file, io, line) catch {};
 }
 
@@ -549,7 +549,7 @@ fn runPushBatch(
         for (pushes) |p| {
             writePushStatus(stdout, io, arena, "error {s} no pusher key configured (GT_PUSHER_KEY_FILE)", .{p.dst});
         }
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     }
 
@@ -601,7 +601,7 @@ fn runPushBatch(
         for (statuses.items) |*s| {
             writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, s.why });
         }
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     }
 
@@ -613,7 +613,7 @@ fn runPushBatch(
     {
         const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(pusher_seed) catch {
             for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pusher key unusable", .{u.refname});
-            writeOut(stdout, io, "\n\n") catch {};
+            writeOut(stdout, io, "\n") catch {};
             return;
         };
         pubkey = kp.public_key.toBytes();
@@ -622,7 +622,7 @@ fn runPushBatch(
     var state_path_buf: [512]u8 = undefined;
     const state_path = std.fmt.bufPrint(&state_path_buf, "{s}.seqs", .{pusher_key_path}) catch {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pusher state path too long", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     };
     var seq_store = profile_mod.SeqStore.init(alloc, io, state_path);
@@ -633,13 +633,13 @@ fn runPushBatch(
 
     const value = publish_mod.encodeValue(arena, repoOf(kind), seq, updates.items) catch {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} descriptor encode failed", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     };
     var scratch: [publish_mod.sig_scratch_len]u8 = undefined;
     const signed = publish_mod.signDescriptor(arena, &pusher_seed, seq, value, &scratch) catch {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} descriptor sign failed", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     };
 
@@ -659,7 +659,7 @@ fn runPushBatch(
     var pack_path_buf: [512]u8 = undefined;
     const pack_path = std.fmt.bufPrint(&pack_path_buf, "{s}/gt-push-{s}.tmp", .{ repo_dir, tag_buf[0..16] }) catch {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack path too long", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     };
     var want_arrays = try arena.alloc([]const u8, updates.items.len);
@@ -670,14 +670,14 @@ fn runPushBatch(
         }
         const f = fs.createFile(io, pack_path, .{ .truncate = true }) catch {
             for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack staging failed", .{u.refname});
-            writeOut(stdout, io, "\n\n") catch {};
+            writeOut(stdout, io, "\n") catch {};
             return;
         };
         defer f.close(io);
         packdriver.packToFileMulti(io, repo_dir, want_arrays, f) catch {
             fs.deleteFile(io, pack_path) catch {};
             for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack build failed", .{u.refname});
-            writeOut(stdout, io, "\n\n") catch {};
+            writeOut(stdout, io, "\n") catch {};
             return;
         };
     }
@@ -685,14 +685,14 @@ fn runPushBatch(
         const st = fs.statFile(io, pack_path, .{}) catch {
             fs.deleteFile(io, pack_path) catch {};
             for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack staging failed", .{u.refname});
-            writeOut(stdout, io, "\n\n") catch {};
+            writeOut(stdout, io, "\n") catch {};
             return;
         };
         pack_len = @intCast(st.size);
         if (pack_len == 0) {
             fs.deleteFile(io, pack_path) catch {};
             for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} pack build failed", .{u.refname});
-            writeOut(stdout, io, "\n\n") catch {};
+            writeOut(stdout, io, "\n") catch {};
             return;
         }
     }
@@ -704,7 +704,7 @@ fn runPushBatch(
     try ensureNode(alloc, io, node_slot, bootstrap_raw);
     const node = node_slot.* orelse {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} no DHT node", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     };
     const p: UrlProfile = switch (kind) {
@@ -713,7 +713,7 @@ fn runPushBatch(
     };
     const refs = resolveProfileRepo(node, arena, &p.root_hex, p.repo) catch {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} profile unreachable for repo", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     };
 
@@ -740,7 +740,7 @@ fn runPushBatch(
     }
     if (candidates.items.len == 0) {
         for (updates.items) |*u| writePushStatus(stdout, io, arena, "error {s} no seeder reachable", .{u.refname});
-        writeOut(stdout, io, "\n\n") catch {};
+        writeOut(stdout, io, "\n") catch {};
         return;
     }
 
@@ -769,7 +769,7 @@ fn runPushBatch(
                         writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, s.why });
                     }
                 }
-                writeOut(stdout, io, "\n\n") catch {};
+                writeOut(stdout, io, "\n") catch {};
 
 
                 return;
@@ -793,5 +793,5 @@ fn runPushBatch(
             writePushStatus(stdout, io, arena, "error {s} {s}", .{ s.dst, s.why });
         }
     }
-    writeOut(stdout, io, "\n\n") catch {};
+    writeOut(stdout, io, "\n") catch {};
 }
