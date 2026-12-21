@@ -164,9 +164,10 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     _ = daemon_mod.ownPeerPortOf(&d);
     const dht_port = d.dht.self_addr.port;
     var line_buf: [128]u8 = undefined;
-    const hex = d.root_key_hex;
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: dht-port {d}\n", .{dht_port}));
-    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{hex}));
+    if (d.root_key_hex) |key| {
+        try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: user-key {s}\n", .{key}));
+    }
     if (d.actor_published) {
         try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: actor-key {s}\n", .{d.actor_key_hex}));
     }

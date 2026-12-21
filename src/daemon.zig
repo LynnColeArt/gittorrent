@@ -89,7 +89,7 @@ pub const Daemon = struct {
     /// by the accept loop, joined by stopAndJoin.
     serve_threads: std.ArrayList(std.Thread) = .empty,
     active_serves: std.atomic.Value(u32) = .init(0),
-    root_key_hex: [40]u8 = undefined,
+    root_key_hex: ?[40]u8 = null,
     /// Actor-keyed profile root (only meaningful with `actor` set).
     actor_key_hex: [40]u8 = undefined,
     actor_published: bool = false,
@@ -331,7 +331,11 @@ pub fn scanAndAnnounce(d: *Daemon) !usize {
         // putItem already kept local copies of every shard (the
         // fetcher resolves them via our `get`); remember the root key
         // for the operator banner.
-        hex.encodeBytes20(&d.root_key_hex, &result.root_key);
+        var root_key_hex: [40]u8 = undefined;
+        hex.encodeBytes20(&root_key_hex, &result.root_key);
+        d.mu.lockUncancelable(d.io);
+        d.root_key_hex = root_key_hex;
+        d.mu.unlock(d.io);
 
         // The actor-keyed publication mirrors the same repos under the
         // actor identity. Best-effort: a failure (DHT hiccup, seq
