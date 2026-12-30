@@ -497,12 +497,18 @@ pub fn runHelperMain(
             return;
         }
         if (std.mem.eql(u8, trimmed, "capabilities")) {
-            writeOut(stdout, io, "fetch\npush\nobject-format\n\n") catch return;
+            writeOut(stdout, io, "fetch\npush\noption\nobject-format\n\n") catch return;
             continue;
         }
         if (std.mem.eql(u8, trimmed, "option object-format") or std.mem.eql(u8, trimmed, "option object-format true")) {
             report_format = true;
             writeOut(stdout, io, "ok\n") catch return;
+            continue;
+        }
+        // Git sends object-format only to helpers advertising "option".
+        // Every other option (including progress) also needs a response.
+        if (std.mem.startsWith(u8, trimmed, "option ")) {
+            writeOut(stdout, io, "unsupported\n") catch return;
             continue;
         }
         if (std.mem.startsWith(u8, trimmed, "list")) {
