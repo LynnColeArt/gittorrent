@@ -248,7 +248,7 @@ and 16 shards per root.
 
 Set `GT_LISTED=1` to list an open daemon profile. Listing defaults to off.
 Sealed repositories stay outside the profile. Upgrade readers and seeders
-together for [v2 private key rotation](docs/PRIVATE-SWARMS.md).
+together for [key rotation and sharded keyrings for up to 256 recipients](docs/PRIVATE-SWARMS.md).
 
 ## Docs
 

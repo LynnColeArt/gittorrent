@@ -892,11 +892,11 @@ fn keyringPublish(d: *Daemon, pe: *PrivateEntry) !void {
     try d.io.randomSecure(&key);
     const wraps = try privacy.wrapKey(arena, d.io, &key, members);
     const rotated = try iso8601Timestamp(arena, d.io);
-    const value = try privacy.encodeKeyringValue(arena, generation, wraps, rotated);
     const keeper = privacy.keeperKeyPair(&pe.keeper_seed);
     const pub_bytes = keeper.public_key.toBytes();
 
     try seq_store.record(&pe.keeper_item_key, seq);
+    const value = try @import("keyring.zig").publishPages(&d.dht, arena, pe.keeper_seed, generation, wraps, rotated);
     var scratch: [privacy.keyring_value_max + 32]u8 = undefined;
     const sig = try bep44.signSeqValue(&keeper, seq, value, &scratch);
     _ = d.dht.putItem(&pub_bytes, seq, value, &sig) catch |e| {

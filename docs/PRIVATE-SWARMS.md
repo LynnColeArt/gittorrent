@@ -1,13 +1,13 @@
 # Private swarms (visibility R1–R4): protocol contract
 
-The daemon publishes v2 keyrings. Updated helpers can also read v1.
+The daemon publishes compact v2 keyrings or sharded v3 keyrings. Updated helpers also read v1.
 
 ## Capability model
 
 A private repository is announced and served **only** through a
 capability: a random 32-byte secret that is its own address. No commit
 SHA ever leaks to the DHT for a private repository, and no profile,
-descriptor or magnet is published. The secret admits a peer to the swarm. Reading a v2 snapshot also requires
+descriptor or magnet is published. The secret admits a peer to the swarm. Reading a v2 or v3 snapshot also requires
 a recipient private key that opens a wrap for that generation.
 
 Out of band the capability is shared as:
@@ -55,7 +55,7 @@ The keyring item is a BEP 44 **mutable** item published by the keeper
 identity at `SHA-1(pubkey(keeper_seed))`, sequence numbers from the
 daemon's existing per-namespace `SeqStore` (namespace `"keyring"`).
 
-Payload `v` is the canonical bencode of:
+For zero through three recipients the v2 payload uses canonical bencode.
 
 ```
 {"version": "hn/private-keyring/2",
@@ -73,18 +73,40 @@ shared = X25519(ephemeral_secret, recipient_pk), key = HKDF-SHA256(
 salt="gittorrent/wrap-v1", ikm=shared), sealed = XChaCha20-Poly1305(
 key, nonce=SHA512("gittorrent/wrap-nonce" ‖ shared)[0..24], content
 key bytes). The recipient public keys are visible to holders of the keyring.
-The current encoding fits three recipients per item.
+
+### Sharded keyrings
+
+For 4–256 recipients the keeper signs a v3 index at the same root.
+Each item carries its generation as the signed BEP 44 sequence. The
+daemon sorts wraps by recipient public key in unsigned byte order.
+
+* Index bytes are `hn/private-keyring/3`, one NUL, the recipient count
+  as a big-endian u16, then the first 24 bytes of each page's last
+  recipient key, in order. The index has at most 32 entries.
+* Page bytes are `hn/private-wraps/3`, one NUL, then up to eight consecutive
+  records. Each record concatenates the raw public key (32 bytes),
+  ephemeral public key (32 bytes) and sealed key with tag (48 bytes).
+  All pages except the last contain eight records.
+* The page signing identity uses the keeper seed as the master seed of
+  `bep44.Identity`. Page i uses zero-based shard number
+  `32 * (generation % 2) + i`. The publisher writes pages before the
+  root. Alternating banks bound storage while the next index is built.
+* Readers select the first upper bound at least as large as their own
+  prefix. On an equal prefix they can continue across a page boundary.
+  The reader checks the signed page sequence, exact page length and
+  full recipient key before unwrapping. A missing or stale page fails
+  the read. Retry after publication has propagated.
 
 The publisher generates an independent random 32-byte content key on
 startup and whenever the advertised refs or member list change. It
 reserves the generation on disk before signing and serving the snapshot.
 The daemon discards the cached bundle and builds the next pack from the
 advertised object IDs. An unchanged snapshot can reuse its sealed bundle.
-The capability stays stable. It cannot derive the v2 content key.
+The capability stays stable. It cannot derive the content key.
 
 Removing a member excludes their key from the next generation. Old
 snapshots and previously downloaded data remain readable. An empty list
-produces no wraps. Upgrade readers before switching the publisher to v2.
+produces no wraps. Upgrade readers before admitting a fourth member.
 The keeper signing seed still derives from the shared capability. Treat
 the link as sensitive and verify the author's signed events separately.
 

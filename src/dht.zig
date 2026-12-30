@@ -80,6 +80,8 @@ pub fn addrFromIp4(ip4: net.Ip4Address) Addr {
 }
 
 pub const Config = struct {
+    /// Short-lived clients cannot serve routing traffic after they exit.
+    read_only: bool = false,
     /// How long the receive loop parks between polling exits.
     recv_drain_ms: u64 = 250,
     /// Client-side deadline for one KRPC request.
@@ -453,9 +455,10 @@ pub const Dht = struct {
         const args = dictGet(msg, "a") orelse return error.Malformed;
         const their_id = try nodeIdOf(args);
 
-        // Requesters are remembered by their advertised id, the way
-        // responses populate tables on the querying side.
-        self.insertNode(.{ .id = their_id, .addr = from, .last_seen_ms = nowMs(self.io) });
+        // BEP 43: avoid routing future lookups to departed CLI clients.
+        const ro = dictGet(msg, "ro");
+        if (ro == null or ro.? != .int or ro.?.int != 1)
+            self.insertNode(.{ .id = their_id, .addr = from, .last_seen_ms = nowMs(self.io) });
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(arena);
@@ -605,7 +608,7 @@ pub const Dht = struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(arena);
         const tid = std.mem.toBytes(std.mem.nativeToBig(u16, key));
-        appendQuery(arena, &out, &tid, method, args) catch |e| {
+        appendQuery(arena, &out, &tid, method, args, self.cfg.read_only) catch |e| {
             self.mu.lockUncancelable(self.io);
             _ = self.pending.remove(key);
             self.mu.unlock(self.io);
@@ -930,7 +933,9 @@ pub const Dht = struct {
                     if (values == .list) {
                         for (values.list) |item| {
                             if (item != .str or item.str.len != compact_peer_len) continue;
-                            const peer_addr = parseCompactPeer(item.str) orelse continue;
+                            var peer_addr = parseCompactPeer(item.str) orelse continue;
+                            if (std.mem.eql(u8, &peer_addr.ip, &.{ 0, 0, 0, 0 }))
+                                peer_addr.ip = cands.items[o.cand].addr.ip;
                             const key = peer_addr.key();
                             if (seen.contains(key)) continue;
                             try seen.put(arena, key, {});
@@ -994,16 +999,9 @@ pub const Dht = struct {
             self.insertNode(.{ .id = their_id, .addr = r.addr, .last_seen_ms = nowMs(self.io) });
             ok += 1;
         }
-        // Self-record: this node keeps serving the hash whether or not
-        // any DHT peer was reachable. When bound unspecified (0.0.0.0)
-        // the loopback address is what peers on this host can dial;
-        // multi-node deployments announce via the observed peer path
-        // (storePeer records the sender's source ip) or configure the
-        // public address explicitly (M7).
-        const self_ip: [4]u8 = if (std.mem.eql(u8, &self.self_addr.ip, &[_]u8{ 0, 0, 0, 0 }))
-            .{ 127, 0, 0, 1 }
-        else
-            self.self_addr.ip;
+        // A wildcard self-announcement means the responding node's
+        // observed address. Never send a remote reader to its own localhost.
+        const self_ip = self.self_addr.ip;
         self.storePeer(infohash, .{
             .addr = .{ .ip = self_ip, .port = port },
             .added_ms = nowMs(self.io),
@@ -1409,7 +1407,10 @@ pub const Dht = struct {
         // Publishers are authoritative for their items: keep a local
         // copy so `get` can serve it without a round trip even when
         // no DHT peer is reachable.
-        self.storeMutableLocally(pubkey_bytes, seq, v, sig) catch {};
+        self.storeMutableLocally(pubkey_bytes, seq, v, sig) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidResponse,
+        };
 
         var ok: usize = 0;
         for (addresses) |addr| {
@@ -1548,27 +1549,18 @@ pub const Dht = struct {
     ) bep44.AuthError!void {
         var scratch: [bep44.value_max + 32]u8 = undefined;
         try bep44.verifySeqValue(pubkey_bytes, seq, v, sig, &scratch);
-        var item_key: [20]u8 = undefined;
-        bep44.itemKeyForBytes(&item_key, pubkey_bytes);
-        self.mu.lockUncancelable(self.io);
-        if (self.mutable.get(item_key)) |stored| {
-            const stale = seq <= stored.seq;
-            self.mu.unlock(self.io);
-            if (stale) return error.SequenceNotAdvancing;
-        } else {
-            self.mu.unlock(self.io);
-        }
         var key: [20]u8 = undefined;
         bep44.itemKeyForBytes(&key, pubkey_bytes);
+        const value = try self.alloc.dupe(u8, v);
+        errdefer self.alloc.free(value);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        const gop = self.mutable.getOrPut(self.alloc, key) catch return error.OutOfMemory;
-        if (!gop.found_existing) gop.value_ptr.* = .{ .pubkey = pubkey_bytes.*, .seq = seq, .v = &.{}, .sig = undefined };
-        const stored = gop.value_ptr;
-        if (stored.v.len > 0) self.alloc.free(stored.v);
-        stored.v = try self.alloc.dupe(u8, v);
-        stored.seq = seq;
-        stored.sig = sig.*;
+        const gop = try self.mutable.getOrPut(self.alloc, key);
+        if (gop.found_existing) {
+            if (seq <= gop.value_ptr.seq) return error.SequenceNotAdvancing;
+            self.alloc.free(gop.value_ptr.v);
+        }
+        gop.value_ptr.* = .{ .pubkey = pubkey_bytes.*, .seq = seq, .v = value, .sig = sig.* };
     }
 
     pub fn verifyToken(self: *Dht, from: Addr, provided: []const u8) bool {
@@ -1689,15 +1681,18 @@ fn appendQuery(
     tid: []const u8,
     method: []const u8,
     args: bencode.Value,
+    read_only: bool,
 ) bencode.EncodeError!void {
     const t = try arena.dupe(u8, tid);
     const q = try arena.dupe(u8, method);
-    const v: bencode.Value = .{ .dict = &[_]bencode.KV{
+    const fields = [_]bencode.KV{
         .{ .key = "t", .val = .{ .str = t } },
         .{ .key = "y", .val = .{ .str = "q" } },
         .{ .key = "q", .val = .{ .str = q } },
         .{ .key = "a", .val = args },
-    } };
+        .{ .key = "ro", .val = .{ .int = 1 } },
+    };
+    const v: bencode.Value = .{ .dict = fields[0..if (read_only) fields.len else fields.len - 1] };
     const bytes = try bencode.encode(arena, v, false);
     try out.appendSlice(arena, bytes);
 }
@@ -1881,7 +1876,7 @@ test "krpc query and response roundtrip" {
 
     const test_id: NodeId = [_]u8{1} ++ [_]u8{0} ** 19;
     var out: std.ArrayList(u8) = .empty;
-    try appendQuery(arena, &out, "t1", "ping", try pingArgs(arena, test_id));
+    try appendQuery(arena, &out, "t1", "ping", try pingArgs(arena, test_id), false);
 
     const v = try bencode.decode(arena, out.items);
     try testing.expectEqualStrings("q", dictStr(v, "y").?);
@@ -2048,4 +2043,18 @@ test "two nodes: bootstrap, announce, getPeers" {
         if (p.addr.port == 30000) found = true;
     }
     try testing.expect(found);
+}
+
+test "read-only helpers learn the publisher without entering its routing table" {
+    const io = testing.io;
+    const addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var publisher = try Dht.init(testing.allocator, io, addr, .{});
+    defer publisher.deinit();
+    var reader = try Dht.init(testing.allocator, io, addr, .{ .read_only = true });
+    defer reader.deinit();
+    try publisher.start();
+    try reader.start();
+    try testing.expectEqual(@as(usize, 1), try reader.bootstrap(&.{publisher.self_addr}));
+    try testing.expectEqual(@as(usize, 1), reader.tableSize());
+    try testing.expectEqual(@as(usize, 0), publisher.tableSize());
 }

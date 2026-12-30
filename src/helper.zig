@@ -303,10 +303,12 @@ fn privatePlanOf(
     const item_key = privacy.keeperItemKey(&keeper_seed);
     const item = (node.getItem(&item_key) catch return error.NoKeyring) orelse return error.NoKeyring;
     defer bep44.freeItem(item, node.alloc);
-    const payload = privacy.parseKeyringValue(arena, item.v) catch return error.NoKeyring;
-    const recovered = privacy.unwrapKey(payload.wraps, member_secret) catch return error.NoMembership;
+    const payload = @import("keyring.zig").open(node, arena, keeper_seed, item.seq, item.v, member_secret) catch |err| switch (err) {
+        error.NoWrapOpens => return error.NoMembership,
+        else => return error.NoKeyring,
+    };
     return .{
-        .content_key = recovered,
+        .content_key = payload.key,
         .generation = payload.generation,
         .wire_mac = privacy.wireMac(&pu.secret),
     };
@@ -700,6 +702,7 @@ pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootst
     } else true;
     const bind = if (local) net.Ip4Address.loopback(0) else net.Ip4Address.unspecified(0);
     n.* = try dht_mod.Dht.init(alloc, io, net.IpAddress{ .ip4 = bind }, .{
+        .read_only = true,
         .rpc_timeout_ms = 2000,
         .recv_drain_ms = 100,
         .rpc_poll_ms = 4,
