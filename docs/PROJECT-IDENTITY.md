@@ -26,8 +26,12 @@ profile shards, and the item key is the project's public identifier,
 40 hex, same URL convention as user keys):
 
     {proto: "hubnot-project", ver: 1, name: <display name>,
-     head: <40-hex commit>, packs: {<refname>: <infohash>...},
+     head: <40- or 64-hex Git commit>, packs: {<refname>: <infohash>...},
      vis: public|unlisted|private}
+
+The signed head preserves the full Git object ID. SHA-1 repositories use 40
+hexadecimal characters and SHA-256 repositories use 64. The project key
+and each BitTorrent infohash remain 40 hexadecimal characters in both cases.
 
 Mapping to the proposed JSON schema:
 
