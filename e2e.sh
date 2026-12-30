@@ -28,7 +28,7 @@ trap cleanup EXIT
 exec 2> "$ROOT/stderr.log"
 
 # 1. the served repository (with the export marker)
-git init -q "$ROOT/src-repo"
+git init -q -b main "$ROOT/src-repo"
 git -C "$ROOT/src-repo" config user.email t@example.com
 git -C "$ROOT/src-repo" config user.name "gt-e2e"
 echo "peer-to-peer git works" > "$ROOT/src-repo/hello.txt"
@@ -39,7 +39,7 @@ git -C "$ROOT/src-repo" tag v0.1
 # the export marker is what makes it announced at all
 touch "$ROOT/src-repo/.git/git-daemon-export-ok"
 # AND an unexported repo: cloning it must fail.
-git init -q "$ROOT/private"
+git init -q -b main "$ROOT/private"
 git -C "$ROOT/private" config user.email t@example.com
 git -C "$ROOT/private" config user.name "gt-e2e"
 echo secret > "$ROOT/private/secret.txt"
@@ -78,7 +78,7 @@ esac
 # The private repo (R1): capability marker instead of an export
 # marker; its capability secret is a FIXED hex fixture so this section
 # is deterministic and offline. Starts with an EMPTY shares list.
-git init -q "$ROOT/sec-repo"
+git init -q -b main "$ROOT/sec-repo"
 git -C "$ROOT/sec-repo" config user.email t@example.com
 git -C "$ROOT/sec-repo" config user.name "gt-e2e"
 echo "peer-to-peer git works" > "$ROOT/sec-repo/hello.txt"

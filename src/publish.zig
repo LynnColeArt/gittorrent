@@ -956,7 +956,6 @@ fn serveAccept(
 
 const dht_id_len = 20;
 
-
 test "publication: adoption over the real wire; refusals change nothing" {
     const io = testing.io;
     const alloc = testing.allocator;
@@ -992,7 +991,7 @@ test "publication: adoption over the real wire; refusals change nothing" {
     dirs.client = try std.fmt.bufPrint(&dirs.client_buf, "{s}/client", .{dir_name});
 
     // Seeder repo: commit A.
-    try fix.git(&.{ "git", "init", "-q", dirs.srv });
+    try fix.git(&.{ "git", "init", "-q", "-b", "main", dirs.srv });
     try fix.git(&.{ "git", "-C", dirs.srv, "config", "user.email", "t@example.com" });
     try fix.git(&.{ "git", "-C", dirs.srv, "config", "user.name", "t" });
     {
