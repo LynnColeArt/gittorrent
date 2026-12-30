@@ -242,6 +242,7 @@ pub fn publishProfile(
     errdefer allocator.free(seqs_out);
 
     for (pages.items, 0..) |page, i| {
+        if (@import("dht.zig").trace_on) std.debug.print("gt: publish page {d}\n", .{i});
         var next_hex: ?[hex_len]u8 = null;
         if (i + 1 < pages.items.len) {
             const next_k: [20]u8 = identity.shardItemKey(@intCast(i + 1));

@@ -150,6 +150,27 @@ pub fn packToFileMulti(
     try checkTerm(term);
 }
 
+/// Packs every object reachable from ALL refs into `out` — the
+/// complete-history pack a private swarm serves (docs/PRIVATE-SWARMS.md
+/// R2): the fetcher never names a want (commit shas never travel), so
+/// the pack is the whole repo, built once, seeded under the
+/// rendezvous. Non-thin like `packToFile` (a private fetch needs no
+/// upload-pack either); `--all` expands every ref without a want list.
+pub fn packAllToFile(
+    io: Io,
+    repo_dir: []const u8,
+    out: Io.File,
+) DriverError!void {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "git", "-C", repo_dir, "pack-objects", "--stdout", "--all", "--quiet" },
+        .stdin = .ignore,
+        .stdout = .{ .file = out },
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    try checkTerm(term);
+}
+
 /// Runs `git index-pack <pack>` (creates the .idx next to the pack).
 pub fn indexPack(alloc: std.mem.Allocator, io: Io, pack_path: []const u8) DriverError!void {
     const res = try std.process.run(alloc, io, .{ .argv = &.{ "git", "index-pack", pack_path } });

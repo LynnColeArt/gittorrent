@@ -1,6 +1,7 @@
 //! gittorrentd — drop-in replacement for upstream's daemon.
 //!
 //! Environment:
+//!   GT_ONLY_REPO     restrict scans to this one directory name under GT_ROOT
 //!   GT_ROOT          where to scan for exported repos (default ".")
 //!   GT_STATE_FILE    sequence numbers file (default ".gt-seqs.txt")
 //!   GT_IDENTITY_FILE 32-byte master seed (created if missing)
@@ -20,6 +21,13 @@
 //!                      may push publications to this daemon's exported
 //!                      repos (T2, docs/PUSH-PATH.md). Unset or empty =
 //!                      fetch-only (the default; every push refused)
+//!   GT_CAPABILITY_FILE  private-swarm input (M10,
+//!                      docs/PRIVATE-SWARMS.md): names a repo's
+//!                      gittorrent-capability file — that repo becomes
+//!                      a private swarm (announced only at its
+//!                      rendezvous; no commit sha, no profile)
+//!   GT_SHARE_FILE      the repo's gittorrent-shares list; the keyring
+//!                      item republishes whenever its mtime changes
 //!
 //! On startup it prints discovery lines for operators/scripts:
 //!   `dht-port <n>`, `user-key <40 hex>`, `actor-key <40 hex>` (when
@@ -71,6 +79,8 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     if (map.get("GT_PACK_CACHE")) |v| opt_pack_cache = v;
     if (map.get("GT_BOOTSTRAP")) |v| opt_bootstrap = v;
     if (map.get("GT_REANNOUNCE_MS")) |v| opt_reannounce_ms = std.fmt.parseInt(u64, v, 10) catch 900_000;
+    const rescan_trace_opt = if (map.get("GT_RESCAN_TRACE")) |v| (v.len != 0 and v[0] != '0') else false;
+    if (rescan_trace_opt) dht_mod.trace_on = true;
     if (map.get("GT_DHT_PORT")) |v| opt_dht_port = std.fmt.parseInt(u16, v, 10) catch 0;
     if (map.get("GT_PEER_PORT")) |v| opt_peer_port = std.fmt.parseInt(u16, v, 10) catch 0;
 
@@ -131,11 +141,21 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     seq_store.* = profile_mod.SeqStore.init(alloc, io, opt_state);
     try seq_store.load();
 
+    // The keyring namespace keeps its own sequence file so a private
+    // swarm's rotations never touch the profile shard sequences.
+    var keyring_state_buf: [512]u8 = undefined;
+    const keyring_state = std.fmt.bufPrint(&keyring_state_buf, "{s}.keyring", .{opt_state}) catch return error.BadStatePath;
+    const keyring_seq_store = try alloc.create(profile_mod.SeqStore);
+    keyring_seq_store.* = profile_mod.SeqStore.init(alloc, io, keyring_state);
+    try keyring_seq_store.load();
+
     var bootstrap: []dht_mod.Addr = &.{};
     if (opt_bootstrap.len > 0) bootstrap = try dht_mod.parseAddrList(alloc, opt_bootstrap);
 
     var d = try daemon_mod.Daemon.init(alloc, io, .{
+        .rescan_trace = rescan_trace_opt,
         .root = opt_root,
+        .only_repo = map.get("GT_ONLY_REPO"),
         .dht_port = opt_dht_port,
         .peer_port = opt_peer_port,
         .bootstrap = bootstrap,
@@ -144,6 +164,9 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         .pack_cache_dir = opt_pack_cache,
         .actor = actor,
         .push_keys = push_keys,
+        .keyring_seq_store = keyring_seq_store,
+        .capability_file = if (map.get("GT_CAPABILITY_FILE")) |v| v else "",
+        .share_file = if (map.get("GT_SHARE_FILE")) |v| v else "",
     });
     try daemon_mod.attachPushPolicy(&d, push_keys);
     try d.dht.start();
@@ -158,6 +181,11 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         var ob: [64]u8 = undefined;
         const msg2 = std.fmt.bufPrint(&ob, "gt: repos {d}\n", .{announced_n}) catch "gt: repos ?\n";
         Io.File.writeStreamingAll(Io.File.stdout(), io, msg2) catch {};
+        const private_n = daemon_mod.privateCountOf(&d);
+        if (private_n > 0) {
+            const msg3 = std.fmt.bufPrint(&ob, "gt: private {d}\n", .{private_n}) catch "gt: private ?\n";
+            Io.File.writeStreamingAll(Io.File.stdout(), io, msg3) catch {};
+        }
     }
 
     // Discovery lines for operators and the e2e harness.

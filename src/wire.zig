@@ -32,6 +32,7 @@ const hex = @import("hex.zig");
 const dht = @import("dht.zig");
 const dht_mod = dht;
 const metainfo = @import("metainfo.zig");
+const privacy = @import("privacy.zig");
 
 pub const id_len = dht.node_id_len;
 pub const hex_len = 2 * id_len;
@@ -271,6 +272,17 @@ pub const Conn = struct {
     /// Our locally-assigned id for `ut_gittorrent` (constant).
     our_gittorrent_id: u8 = 1,
     closed: bool = false,
+    /// BEP 10 extension handshake `mp` (docs/PRIVATE-SWARMS.md R4):
+    /// what WE send (client side, set before the exchange for
+    /// gittorrents:// URLs) and what THEY sent (server side), verified
+    /// right after the exchange against the swarm's wire MAC.
+    our_mp: ?[privacy.proof_len]u8 = null,
+    their_mp: ?[privacy.proof_len]u8 = null,
+    /// The remote's handshake fields (server side): the R4 proof is
+    /// computed over exactly the bytes the remote sent, so the server
+    /// recomputes it from these.
+    their_reserved: [8]u8 = [_]u8{0} ** 8,
+    their_peer_id: [id_len]u8 = [_]u8{0} ** id_len,
     /// The infohash the remote dialed us with (server side), or the
     /// infohash we dialed for (client side). For pack-torrent
     /// connections this is the real, content-derived infohash.
@@ -330,6 +342,34 @@ pub const Conn = struct {
         addr: dht.Addr,
         infohash: [id_len]u8,
     ) ConnError!Conn {
+        return dialCommon(alloc, io, cfg, addr, infohash, null);
+    }
+
+    /// Client-side dial for a private swarm (gittorrents://, R4): the
+    /// extension handshake carries `mp` —
+    /// HMAC-SHA256(wire_mac, rendezvous || reserved || our handshake
+    /// bytes) — computed over exactly the handshake we are about to
+    /// send. Public swarms must not send `mp` (possession there is
+    /// public); dial() does not.
+    pub fn dialPrivate(
+        alloc: std.mem.Allocator,
+        io: Io,
+        cfg: Config,
+        addr: dht.Addr,
+        rendezvous: [id_len]u8,
+        wire_mac: *const [32]u8,
+    ) ConnError!Conn {
+        return dialCommon(alloc, io, cfg, addr, rendezvous, wire_mac);
+    }
+
+    fn dialCommon(
+        alloc: std.mem.Allocator,
+        io: Io,
+        cfg: Config,
+        addr: dht.Addr,
+        infohash: [id_len]u8,
+        wire_mac: ?*const [32]u8,
+    ) ConnError!Conn {
         const dest = net.IpAddress{ .ip4 = .{ .bytes = addr.ip, .port = addr.port } };
         const stream = try net.IpAddress.connect(&dest, io, .{ .mode = .stream });
         var conn = Conn{
@@ -341,6 +381,9 @@ pub const Conn = struct {
             .self_peer_id = makePeerId(io),
         };
         try conn.initSockIo();
+        if (wire_mac) |mac| {
+            conn.our_mp = privacy.macProof(mac, &infohash, &reserved_flags, &conn.self_peer_id);
+        }
         errdefer conn.close();
         try conn.exchangeHandshake(.{ .client = infohash });
         try conn.exchangeExtensions();
@@ -402,8 +445,10 @@ pub const Conn = struct {
     fn exchangeOpenHandshake(self: *Conn) ConnError!void {
         var remote: [handshake_len]u8 = undefined;
         try self.readExact(&remote, self.cfg.handshake_timeout_ms);
-        _ = decodeHandshake(&remote) catch return error.HandshakeMalformed;
+        const parsed = decodeHandshake(&remote) catch return error.HandshakeMalformed;
         self.rendezvous_infohash = remote[28..48].*;
+        self.their_reserved = remote[20..28].*;
+        self.their_peer_id = parsed.peer_id;
         var hs_buf: [handshake_len]u8 = undefined;
         encodeHandshake(.{ .infohash = self.rendezvous_infohash, .peer_id = self.self_peer_id }, &hs_buf);
         try self.writeAll(&hs_buf);
@@ -430,6 +475,8 @@ pub const Conn = struct {
                 const got = decodeHandshake(&remote) catch return error.HandshakeMalformed;
                 if (!std.mem.eql(u8, &got.infohash, &expected)) return error.HandshakeMismatch;
                 self.rendezvous_infohash = got.infohash;
+                self.their_reserved = remote[20..28].*;
+                self.their_peer_id = got.peer_id;
                 encodeHandshake(.{ .infohash = got.infohash, .peer_id = self.self_peer_id }, &hs_buf);
                 try self.writeAll(&hs_buf);
             },
@@ -449,6 +496,9 @@ pub const Conn = struct {
             const v_str = try arena.dupe(u8, self.cfg.client_name);
             var kvs: std.ArrayList(bencode.KV) = .empty;
             try kvs.append(arena, .{ .key = @constCast("m"), .val = m_dict });
+            if (self.our_mp) |*proof| {
+                try kvs.append(arena, .{ .key = @constCast("mp"), .val = .{ .str = try arena.dupe(u8, proof) } });
+            }
             if (self.metadata_size != 0) {
                 try kvs.append(arena, .{ .key = @constCast("metadata_size"), .val = .{ .int = @intCast(self.metadata_size) } });
             }
@@ -493,6 +543,14 @@ pub const Conn = struct {
             if (dictGet(m, "ut_metadata")) |their_um_val| {
                 if (their_um_val == .int) {
                     self.their_ut_metadata_id = std.math.cast(u8, their_um_val.int) orelse 0;
+                }
+            }
+            // R4: the capability proof rides this same handshake. A
+            // missing or non-32-byte `mp` stays null; the server drops
+            // such connections with the drip-fed delay (no reply).
+            if (dictStr(dict, "mp")) |proof_bytes| {
+                if (proof_bytes.len == privacy.proof_len) {
+                    self.their_mp = proof_bytes[0..privacy.proof_len].*;
                 }
             }
         }
@@ -1353,6 +1411,33 @@ pub const TorrentPack = struct {
     readAt: *const fn (src: *anyopaque, buf: []u8, offset: usize) ReadAtError!void,
     /// Releases `src` (close fd, free memory); null for borrowed src.
     deinit: ?*const fn (src: *anyopaque) void = null,
+    /// Private-swarm serving plan (docs/PRIVATE-SWARMS.md R2). When
+    /// set, `info_bencoded` is the SEALED torrentMeta frame
+    /// (`0x01 || ct || tag`): the metainfo travels sealed and every
+    /// piece serves as ciphertext (`plain piece || tag`) under its
+    /// derived nonce. The pack file itself stays plaintext; only the
+    /// wire is sealed. `total_len` is the WIRE length.
+    privacy: ?ServePrivacy = null,
+};
+
+/// The R4 gate (docs/PRIVATE-SWARMS.md): true when the connection's
+/// extension handshake carried a valid `mp` proof for this swarm —
+/// computed over exactly the bytes the client's handshake carried
+/// (rendezvous dialed, reserved field, peer id), keyed by the wire MAC
+/// the seeder derived from the capability. Serves everything only when
+/// true; the caller drip-delays and drops on false.
+pub fn privacyProofOk(conn: *const Conn, wire_mac: *const [32]u8) bool {
+    const expected = privacy.macProof(wire_mac, &conn.rendezvous_infohash, &conn.their_reserved, &conn.their_peer_id);
+    const got = conn.their_mp orelse return false;
+    return privacy.proofEql(&got, &expected);
+}
+
+/// The private-swarm serve parameters (R2). The content key and
+/// generation are all that both roles need: every piece nonce is
+/// derived locally, no nonce travels.
+pub const ServePrivacy = struct {
+    content_key: [32]u8,
+    generation: u32,
 };
 
 /// Torrent-mode serve loop: requestMeta -> torrentMeta; BEP 3 piece
@@ -1372,14 +1457,37 @@ pub fn serveTorrentConn(
     // bench found this: a pack larger than one piece had every index
     // served from its `begin` offset, because only single-piece packs
     // ever ran through here before.
+    //
+    // For a private swarm (R2) the metainfo travels SEALED, so the
+    // wire carries a ciphertext piece grid: piece i is
+    // plain_len_i + 16 bytes (plain piece || tag). The grid below is
+    // parsed from the DECRYPTED info; the wire length re-pads the
+    // total for the BEP 3 request bounds.
+    const serve_privacy: ?ServePrivacy = pack.privacy;
+    var plain_total: usize = 0;
     const grid: PieceGrid = blk: {
-        const info = bencode.decode(arena_state.allocator(), pack.info_bencoded) catch return error.ProtocolMalformed;
+        var info_bytes: []const u8 = pack.info_bencoded;
+        if (pack.privacy) |sp| {
+            // The sealed frame must decrypt with the exact key the
+            // seeder configured: anything else would betray R2.
+            info_bytes = privacy.openMetaFrame(arena_state.allocator(), pack.info_bencoded, &sp.content_key, false) catch return error.ProtocolMalformed;
+            const meta = bencode.decode(arena_state.allocator(), info_bytes) catch return error.ProtocolMalformed;
+            const len_field = dictGet(meta, "length") orelse return error.ProtocolMalformed;
+            if (len_field != .int) return error.ProtocolMalformed;
+            plain_total = @intCast(len_field.int);
+        }
+        const info = bencode.decode(arena_state.allocator(), info_bytes) catch return error.ProtocolMalformed;
         const len_field = dictGet(info, "length") orelse return error.ProtocolMalformed;
         const plen_field = dictGet(info, "piece length") orelse return error.ProtocolMalformed;
         if (len_field != .int or plen_field != .int) return error.ProtocolMalformed;
         const piece_len: usize = @intCast(plen_field.int);
-        const total_len: usize = @intCast(len_field.int);
-        if (piece_len == 0 or total_len != pack.total_len) return error.ProtocolMalformed;
+        var total_len: usize = @intCast(len_field.int);
+        if (piece_len == 0 or total_len == 0) return error.ProtocolMalformed;
+        if (pack.privacy != null) {
+            // Wire accounting: every piece carries +16 bytes of tag.
+            const n_pieces = (total_len + piece_len - 1) / piece_len;
+            total_len += n_pieces * privacy.aead_tag_len;
+        } else if (total_len != pack.total_len) return error.ProtocolMalformed;
         break :blk .{
             .piece_len = piece_len,
             .total_len = total_len,
@@ -1392,6 +1500,13 @@ pub fn serveTorrentConn(
     // entire pack-related memory cost.
     const piece_buf = try self.alloc.alloc(u8, grid.piece_len);
     defer self.alloc.free(piece_buf);
+    // Private swarms also keep one ciphertext assembly buffer (the
+    // wire piece is `plain || tag`, built here per request).
+    const enc_buf: ?[]u8 = if (serve_privacy != null)
+        try self.alloc.alloc(u8, grid.piece_len + privacy.aead_tag_len)
+    else
+        null;
+    defer if (enc_buf) |eb| self.alloc.free(eb);
 
     // Keep the connection simple: one unchoke after the handshake (we
     // are never choked ourselves; send unchoke proactively), plus a
@@ -1506,11 +1621,42 @@ pub fn serveTorrentConn(
                     .begin = std.mem.readInt(u32, f.payload[4..8], .big),
                     .length = std.mem.readInt(u32, f.payload[8..12], .big),
                 };
-                // Bounds per BEP 3: the (index, begin, length) triple
-                // must stay inside its own piece and inside the pack, so
-                // a hostile peer cannot make us serve cross-piece or
-                // out-of-range bytes.
+                // One arena per request (decode + reply); the piece
+                // buffer below is reused across requests.
                 if (req.index >= grid.n_pieces) return;
+
+                if (serve_privacy) |sp| {
+                    // R2: the wire piece is the ENCRYPTED piece (plain
+                    // piece || tag), built fresh here — the plaintext
+                    // never leaves the process, and no nonce is stored
+                    // or travels (both roles derive it). Blocks address
+                    // the ciphertext blob: (index, begin, len) must
+                    // stay inside its wire piece.
+                    const plain_len = @min(grid.piece_len, plain_total - req.index * grid.piece_len);
+                    const wire_len = plain_len + privacy.aead_tag_len;
+                    if (req.begin + req.length > wire_len) return;
+                    pack.readAt(pack.src, piece_buf[0..plain_len], req.index * grid.piece_len) catch return error.Io;
+                    var tag: [privacy.aead_tag_len]u8 = undefined;
+                    privacy.sealPiece(enc_buf.?[0..plain_len], &tag, piece_buf[0..plain_len], &sp.content_key, sp.generation, @intCast(req.index));
+                    @memcpy(enc_buf.?[plain_len..][0..privacy.aead_tag_len], tag[0..]);
+                    var arena_state2 = std.heap.ArenaAllocator.init(self.alloc);
+                    defer arena_state2.deinit();
+                    var out: std.ArrayList(u8) = .empty;
+                    defer out.deinit(arena_state2.allocator());
+                    try appendPieceBlock(arena_state2.allocator(), &out, .{
+                        .index = req.index,
+                        .begin = req.begin,
+                        .data = enc_buf.?[req.begin..][0..req.length],
+                    });
+                    try self.writeAll(out.items);
+                    _ = arena_state.reset(.retain_capacity);
+                    continue;
+                }
+
+                // Public bounds per BEP 3: the (index, begin, length)
+                // triple must stay inside its own piece and inside the
+                // pack, so a hostile peer cannot make us serve
+                // cross-piece or out-of-range bytes.
                 if (req.begin + req.length > grid.piece_len) return;
                 const start = req.index * grid.piece_len + req.begin;
                 const end = start + req.length;
@@ -1809,17 +1955,35 @@ fn torrentMetaExchange(conn: *Conn, timeout_ms: u64) ConnError!?[]u8 {
 
 /// Parsed metainfo plus the pinned bytes. `hashes` is owned separately
 /// from `bytes` (the decode arena dies on return); free via `free`.
+/// `bytes` is exactly what the peer sent: the plaintext bencode for a
+/// public swarm, the sealed frame for a private one (the byte-exact
+/// cross-seeder comparison compares these).
 pub const MetaPack = struct {
     bytes: []u8,
     total_len: usize,
     piece_len: usize,
     n_pieces: usize,
     hashes: []const u8,
+    /// Private-swarm fetch plan (docs/PRIVATE-SWARMS.md R2). When set,
+    /// `bytes` is the sealed frame, `total_len` is the PLAINTEXT
+    /// length, the piece grid is the plaintext one, and every
+    /// downloaded piece is decrypted before its SHA-1 verification.
+    privacy: ?PrivatePlan = null,
 
     pub fn free(self: *MetaPack, alloc: std.mem.Allocator) void {
         alloc.free(self.bytes);
         alloc.free(@constCast(self.hashes));
     }
+};
+
+/// The private-swarm fetch parameters: everything the fetcher derives
+/// from the capability URL (docs/PRIVATE-SWARMS.md). `rendezvous` is
+/// the DHT announce + wire handshake key; pieces travel ciphertext
+/// under the per-piece derived nonce.
+pub const PrivatePlan = struct {
+    content_key: [32]u8,
+    generation: u32,
+    wire_mac: [32]u8,
 };
 
 /// Parses one metainfo dict; `hashes` is a view into `bytes`.
@@ -1850,18 +2014,42 @@ pub fn parseMetaPack(alloc: std.mem.Allocator, bytes: []const u8) (ConnError || 
 
 /// Dials the candidate seeders in order until one answers
 /// `requestMeta`; returns the pinned metainfo. `null` when none of
-/// them does — every dial is closed before the next.
+/// them does — every dial is closed before the next. With a `plan`,
+/// the dial carries the R4 `mp` proof and the reply must be the SEALED
+/// metainfo frame (docs/PRIVATE-SWARMS.md): it is decrypted and parsed
+/// as plaintext meta, failing closed on anything else.
 pub fn torrentFetchMeta(
     alloc: std.mem.Allocator,
     io: Io,
     addrs: []const dht_mod.Addr,
     pack_infohash: *const [id_len]u8,
     timeout_ms: u64,
+    plan: ?*const PrivatePlan,
 ) ?MetaPack {
     for (addrs) |addr| {
-        var conn = Conn.dial(alloc, io, .{ .msg_timeout_ms = timeout_ms }, addr, pack_infohash.*) catch continue;
+        var conn = if (plan) |p|
+            Conn.dialPrivate(alloc, io, .{ .msg_timeout_ms = timeout_ms }, addr, pack_infohash.*, &p.wire_mac) catch continue
+        else
+            Conn.dial(alloc, io, .{ .msg_timeout_ms = timeout_ms }, addr, pack_infohash.*) catch continue;
         defer conn.close();
         const meta_keep = (torrentMetaExchange(&conn, timeout_ms) catch continue) orelse continue;
+        if (plan) |p| {
+            defer alloc.free(meta_keep);
+            // Fail closed: a private swarm only accepts the sealed
+            // frame (flag 0x01), decrypted with the derived content
+            // key. The pinned meta bytes stay the SEALED frame exactly
+            // as received, so cross-seeder comparison is on wire bytes.
+            const plain = privacy.openMetaFrame(alloc, meta_keep, &p.content_key, false) catch continue;
+            defer alloc.free(plain);
+            var parsed = parseMetaPack(alloc, plain) catch continue;
+            // The pinned meta bytes are the SEALED frame exactly as
+            // received (the piece spool byte-compares what peer seeders
+            // actually send; the parsed totals/hashes stay plaintext).
+            alloc.free(parsed.bytes);
+            parsed.bytes = alloc.dupe(u8, meta_keep) catch continue;
+            parsed.privacy = p.*;
+            return parsed;
+        }
         const parsed = parseMetaPack(alloc, meta_keep) catch {
             alloc.free(meta_keep);
             continue;
@@ -1900,6 +2088,10 @@ pub const PieceSpool = struct {
     n_pieces: usize,
     have: []bool,
     done_count: usize = 0,
+    /// Private-swarm plan carried from the pinned metainfo (null =
+    /// public swarm). Pieces travel ciphertext (plain || tag) and are
+    /// decrypted before verification and commit.
+    plan: ?PrivatePlan = null,
 
     pub const OpenError = error{ OutOfMemory, Io } || Io.File.OpenError || Io.File.SetLengthError || Io.File.StatError || bencode.EncodeError || Io.Writer.Error;
 
@@ -1931,6 +2123,7 @@ pub const PieceSpool = struct {
             .piece_len = meta.piece_len,
             .n_pieces = meta.n_pieces,
             .have = try alloc.alloc(bool, meta.n_pieces),
+            .plan = meta.privacy,
         };
         var adopted = false;
 
@@ -2193,7 +2386,10 @@ fn sweepOnce(
 fn sweepWorker(sw: *Sweep, addr: dht_mod.Addr, pack_infohash: *const [id_len]u8) void {
     const alloc = sw.spool.alloc;
     const io = sw.io;
-    var conn = Conn.dial(alloc, io, .{ .msg_timeout_ms = sw.timeout_ms }, addr, pack_infohash.*) catch return;
+    var conn = if (sw.spool.plan) |*plan|
+        Conn.dialPrivate(alloc, io, .{ .msg_timeout_ms = sw.timeout_ms }, addr, pack_infohash.*, &plan.wire_mac) catch return
+    else
+        Conn.dial(alloc, io, .{ .msg_timeout_ms = sw.timeout_ms }, addr, pack_infohash.*) catch return;
     defer conn.close();
     const meta_keep = (torrentMetaExchange(&conn, sw.timeout_ms) catch return) orelse {
         sw.corrupt.store(true, .release);
@@ -2205,13 +2401,25 @@ fn sweepWorker(sw: *Sweep, addr: dht_mod.Addr, pack_infohash: *const [id_len]u8)
         return;
     }
 
-    // One piece-sized landing buffer, reused across claims.
-    const buf = alloc.alloc(u8, sw.spool.piece_len) catch return;
+    // One piece-sized landing buffer, reused across claims; a private
+    // wire piece carries the AEAD tag after the plaintext bytes.
+    const buf_len = if (sw.spool.plan != null)
+        sw.spool.piece_len + privacy.aead_tag_len
+    else
+        sw.spool.piece_len;
+    const buf = alloc.alloc(u8, buf_len) catch return;
     defer alloc.free(buf);
+    // Private swarms decrypt into a second heap buffer: the plaintext
+    // piece lands here before verification and commit.
+    const plain_out = if (sw.spool.plan != null)
+        alloc.alloc(u8, sw.spool.piece_len) catch return
+    else
+        buf[0..0];
+    defer if (sw.spool.plan != null) alloc.free(plain_out);
 
     while (true) {
         const idx = sw.claimNext() orelse return;
-        if (!sweepWorkerPiece(sw, &conn, idx, buf)) {
+        if (!sweepWorkerPiece(sw, &conn, idx, buf, plain_out)) {
             sw.release(idx);
             return;
         }
@@ -2220,12 +2428,19 @@ fn sweepWorker(sw: *Sweep, addr: dht_mod.Addr, pack_infohash: *const [id_len]u8)
 
 /// Fetches one claimed piece through the standard block window; true
 /// on success (verified + committed to the spool), false ends the
-/// worker (and releases the claim).
-fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8) bool {
+/// worker (and releases the claim). For a private swarm the wire
+/// piece is `plain || tag` (+16 bytes); the plaintext is recovered
+/// under the derived nonce, AEAD-authenticated, THEN sha1-verified
+/// against the metainfo before it lands in the spool.
+fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8, plain_out: []u8) bool {
     const spool = sw.spool;
     const r0 = idx * spool.piece_len;
     const r1 = @min(r0 + spool.piece_len, spool.total_len);
-    const want_len = r1 - r0;
+    const plain_len = r1 - r0;
+    const wire_len = if (spool.plan != null)
+        plain_len + privacy.aead_tag_len
+    else
+        plain_len;
 
     var received: usize = 0;
     var sent: usize = 0;
@@ -2233,8 +2448,10 @@ fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8) bool {
     defer frame_arena.deinit();
 
     // Blocks are requested in piece-local order; `sent`/`received`
-    // count BLOCKS, and reply #r must be block #r.
-    const n_blocks = (want_len + pack_block_len - 1) / pack_block_len;
+    // count BLOCKS, and reply #r must be block #r. On the wire the
+    // piece spans `wire_len` bytes; the plaintext piece spans
+    // `plain_len`.
+    const n_blocks = (wire_len + pack_block_len - 1) / pack_block_len;
     while (received < n_blocks) {
         if (sent - received < pack_piece_window and sent < n_blocks) {
             _ = frame_arena.reset(.retain_capacity);
@@ -2244,7 +2461,7 @@ fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8) bool {
             var budget = pack_piece_window - (sent - received);
             while (budget > 0 and sent < n_blocks) : (sent += 1) {
                 const begin = sent * pack_block_len;
-                const take = @min(pack_block_len, want_len - begin);
+                const take = @min(pack_block_len, wire_len - begin);
                 appendPieceRequest(ra, &batch, .{ .index = idx, .begin = begin, .length = take }) catch return false;
                 budget -= 1;
             }
@@ -2258,6 +2475,7 @@ fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8) bool {
         if (f.msg_id != 7) continue;
         if (f.payload.len < 8) {
             sw.corrupt.store(true, .release);
+            std.debug.print("DEBUG sweep corrupt A\n", .{});
             return false;
         }
         const p_idx: usize = std.mem.readInt(u32, f.payload[0..4], .big);
@@ -2268,24 +2486,52 @@ fn sweepWorkerPiece(sw: *Sweep, conn: *Conn, idx: usize, buf: []u8) bool {
         // reply counts against the window.
         const expect_begin = received * pack_block_len;
         received += 1;
-        if (p_idx != idx or expect_begin >= want_len or p_begin != expect_begin) {
+        if (p_idx != idx or expect_begin >= wire_len or p_begin != expect_begin) {
             sw.corrupt.store(true, .release);
+            std.debug.print("DEBUG sweep corrupt A\n", .{});
             return false;
         }
-        const take = @min(pack_block_len, want_len - p_begin);
+        const take = @min(pack_block_len, wire_len - p_begin);
         if (chunk.len != take) {
             sw.corrupt.store(true, .release);
+            std.debug.print("DEBUG sweep corrupt A\n", .{});
             return false;
         }
         @memcpy(buf[p_begin..][0..chunk.len], chunk);
-        if (p_begin + chunk.len < want_len) continue;
+        if (p_begin + chunk.len < wire_len) continue;
+
+        if (spool.plan) |plan| {
+            // Private swarm: the wire piece is `plain || tag`. Recover
+            // the plaintext under the derived nonce (AEAD auth is the
+            // transport integrity check), then verify the plaintext
+            // SHA-1 against the metainfo, then commit the PLAINTEXT
+            // bytes at their pack offset.
+            var tag: [privacy.aead_tag_len]u8 = undefined;
+            @memcpy(tag[0..], buf[plain_len..][0..privacy.aead_tag_len]);
+            privacy.openPiece(plain_out[0..plain_len], buf[0..plain_len], tag, &plan.content_key, plan.generation, @intCast(idx)) catch {
+                sw.corrupt.store(true, .release);
+                return false;
+            };
+            var h: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(plain_out[0..plain_len], &h, .{});
+            if (!std.mem.eql(u8, &h, spool.hashes[idx * 20 ..][0..20])) {
+                sw.corrupt.store(true, .release);
+                return false;
+            }
+            spool.commitPiece(idx, plain_out[0..plain_len]) catch {
+                sw.broken.store(true, .release);
+                return false;
+            };
+            return true;
+        }
         var h: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(buf[0..want_len], &h, .{});
+        std.crypto.hash.Sha1.hash(buf[0..plain_len], &h, .{});
         if (!std.mem.eql(u8, &h, spool.hashes[idx * 20 ..][0..20])) {
             sw.corrupt.store(true, .release);
+            std.debug.print("DEBUG sweep corrupt A\n", .{});
             return false;
         }
-        spool.commitPiece(idx, buf[0..want_len]) catch {
+        spool.commitPiece(idx, buf[0..plain_len]) catch {
             sw.broken.store(true, .release);
             return false;
         };
@@ -2447,7 +2693,7 @@ test "pack torrent: multi-peer fetch fails over and resumes from the spool" {
     const thread_a = try std.Thread.spawn(.{}, torrentLimitedServeFor, .{ io, alloc, &server_a, pack_ih, &src, @as(usize, 1), @as(usize, 3), &result_a });
 
     // Fetch meta from the limited seeder.
-    const meta_pack = torrentFetchMeta(alloc, io, &.{peer_a}, &pack_ih, 5_000) orelse {
+    const meta_pack = torrentFetchMeta(alloc, io, &.{peer_a}, &pack_ih, 5_000, null) orelse {
         thread_a.join();
         return error.TestUnexpectedResult;
     };
@@ -2871,4 +3117,243 @@ test "ut_metadata: a magnet-only client fetches the metainfo (BEP 9)" {
     if (serve_result) |e| {
         if (e != error.Closed) return e;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Private swarms (docs/PRIVATE-SWARMS.md R2 + R4): the serve side is
+// the wire's own; both roles derive everything from the capability.
+// ---------------------------------------------------------------------------
+
+const PrivTestSrc = struct {
+    plain: []const u8,
+    sealed: []const u8,
+    content_key: [32]u8,
+    generation: u32,
+    rend: [id_len]u8,
+    wire_total: usize,
+    /// Connections that failed the R4 gate (negative tests count them).
+    r4_refused: usize = 0,
+    /// Connections whose extension handshake carried an `mp` proof.
+    saw_mp: usize = 0,
+
+    fn readAt(src: *anyopaque, buf: []u8, offset: usize) ReadAtError!void {
+        const self: *PrivTestSrc = @ptrCast(@alignCast(src));
+        if (offset + buf.len > self.plain.len) return error.Io;
+        @memcpy(buf, self.plain[offset..][0..buf.len]);
+    }
+};
+
+fn privTestPackFor(ctx: *anyopaque, infohash: *const [id_len]u8) ?TorrentPack {
+    const self: *PrivTestSrc = @ptrCast(@alignCast(ctx));
+    if (!std.mem.eql(u8, infohash, &self.rend)) return null;
+    return .{
+        .info_bencoded = self.sealed,
+        .total_len = self.wire_total,
+        .src = self,
+        .readAt = PrivTestSrc.readAt,
+        .privacy = .{ .content_key = self.content_key, .generation = self.generation },
+    };
+}
+
+/// The private serve loop exactly as the daemon's serveOne runs it:
+/// open handshake, extension exchange (the client's `mp` arrives
+/// here), the R4 gate, then the torrent serve. On gate failure: the
+/// drip-fed delay, then an unanswered drop.
+fn acceptServePrivate(
+    io: Io,
+    alloc: std.mem.Allocator,
+    server: *net.Server,
+    src: *PrivTestSrc,
+    wire_mac: *const [32]u8,
+    drop_delay_ms: u64,
+    max_conns: usize,
+    stop: *std.atomic.Value(bool),
+    result: *?ConnError,
+) void {
+    var served_n: usize = 0;
+    while (served_n < max_conns and !stop.load(.acquire)) : (served_n += 1) {
+        // The join waker's connection is never served: accept it,
+        // then read the flag again before doing any wire work.
+        const stream = server.accept(io) catch return;
+        if (stop.load(.acquire)) {
+            stream.close(io);
+            return;
+        }
+        acceptServePrivateOnce(io, alloc, server, stream, src, wire_mac, drop_delay_ms, result);
+        if (stop.load(.acquire)) return;
+        // Only a non-Closed error stops the loop (a Closed is also what
+        // the join-waker connection leaves behind).
+        if (result.*) |e| {
+            if (e != error.Closed) return;
+            result.* = null;
+        }
+    }
+}
+
+fn acceptServePrivateOnce(
+    io: Io,
+    alloc: std.mem.Allocator,
+    server_unused: *net.Server,
+    stream: net.Stream,
+    src: *PrivTestSrc,
+    wire_mac: *const [32]u8,
+    drop_delay_ms: u64,
+    result: *?ConnError,
+) void {
+    _ = server_unused;
+    var conn = Conn.acceptBeginInto(alloc, io, .{ .msg_timeout_ms = 5_000 }, stream) catch |e| {
+        result.* = e;
+        stream.close(io);
+        return;
+    };
+    defer conn.close();
+    conn.exchangeExtensions() catch |e| {
+        result.* = e;
+        return;
+    };
+    if (conn.their_mp != null) src.saw_mp += 1;
+    if (!privacyProofOk(&conn, wire_mac)) {
+        src.r4_refused += 1;
+        io.sleep(.{ .nanoseconds = drop_delay_ms * std.time.ns_per_ms }, .awake) catch {};
+        return; // nothing served, ever
+    }
+    serveTorrentConn(&conn, .{ .ctx = src, .packForInfohash = privTestPackFor }) catch |e| {
+        result.* = e;
+    };
+}
+
+test "private swarm: sealed meta and ciphertext pieces round trip to plaintext" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    var srv = try net.IpAddress.listen(&net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) }, io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+
+    // The capability and its derivations (fixed test secret).
+    const S = [_]u8{0x51} ** 32;
+    const rend = privacy.rendezvous(&S);
+    const wire_mac = privacy.wireMac(&S);
+    const content_key = try privacy.contentKey(&S, 1);
+
+    const pack = "private pack bytes that must not cross the wire unencrypted" ** 40;
+    var meta_plain = try metainfo.build(alloc, "history.pack", pack, 512);
+    defer meta_plain.free(alloc);
+    const sealed = try privacy.sealMeta(alloc, meta_plain.info_bencoded, &content_key);
+    defer alloc.free(sealed);
+
+    var src = PrivTestSrc{
+        .plain = pack,
+        .sealed = sealed,
+        .content_key = content_key,
+        .generation = 1,
+        .rend = rend,
+        .wire_total = pack.len + meta_plain.piece_hashes.len * privacy.aead_tag_len,
+    };
+
+    var result: ?ConnError = null;
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const worker = try std.Thread.spawn(.{}, acceptServePrivate, .{ io, alloc, &srv, &src, &wire_mac, 10, 3, &stop_flag, &result });
+    defer {
+        stop_flag.store(true, .release);
+        // Wake a parked accept with a throwaway connection (closed
+        // immediately: the serve loop reads an immediate EOF on it).
+        const wake_addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = srv.socket.address.ip4.port } };
+        if (net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |wstream| wstream.close(io) else |_| {}
+        worker.join();
+    }
+
+    // The fetcher derives the whole plan from the capability URL and
+    // downloads the private swarm exactly as the helper does.
+    const addr = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = srv.socket.address.ip4.port };
+    var plan = PrivatePlan{ .content_key = content_key, .generation = 1, .wire_mac = wire_mac };
+
+    const fs = Io.Dir.cwd();
+    fs.deleteTree(io, "tmp-wire-priv") catch {};
+    defer fs.deleteTree(io, "tmp-wire-priv") catch {};
+    try fs.createDirPath(io, "tmp-wire-priv");
+    const dir_name = "tmp-wire-priv";
+    const part_path = dir_name ++ "/gt-priv.pack.part";
+
+    const meta = torrentFetchMeta(alloc, io, &.{addr}, &rend, 5_000, &plan) orelse return error.NoPeers;
+    // The pinned meta bytes are the SEALED frame exactly as received.
+    try testing.expectEqual(privacy.meta_sealed_flag, meta.bytes[0]);
+    try testing.expect(meta.privacy != null);
+
+    // open CONSUMES the metainfo (the spool pins its bytes); the spool
+    // deinit is the only free from here on.
+    var spool = try PieceSpool.open(alloc, io, part_path, fetch_default_state_suffix, meta, &rend);
+    defer spool.deinit();
+    try torrentDownloadMulti(alloc, &.{addr}, &rend, 5_000, &spool);
+    try testing.expectEqual(@as(usize, 0), spool.remaining());
+
+    // The spool holds the PLAINTEXT pack: integrity survived both the
+    // AEAD and the plaintext SHA-1 checks.
+    const rf = try fs.openFile(io, part_path, .{ .mode = .read_only });
+    defer rf.close(io);
+    var rr = rf.reader(io, &.{});
+    const received = try rr.interface.allocRemaining(alloc, .limited(pack.len + 1));
+    defer alloc.free(received);
+    try testing.expectEqualSlices(u8, pack, received);
+}
+
+test "private swarm: no mp or wrong capability serves nothing" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+
+    const S = [_]u8{0x51} ** 32;
+    const rend = privacy.rendezvous(&S);
+    const wire_mac = privacy.wireMac(&S);
+    const content_key = try privacy.contentKey(&S, 1);
+    const pack = "sealed history bytes" ** 10;
+    var meta_plain = try metainfo.build(alloc, "history.pack", pack, 64);
+    defer meta_plain.free(alloc);
+    const sealed = try privacy.sealMeta(alloc, meta_plain.info_bencoded, &content_key);
+    defer alloc.free(sealed);
+    const wire_total = pack.len + meta_plain.piece_hashes.len * privacy.aead_tag_len;
+
+    var src_no_mp = PrivTestSrc{ .plain = pack, .sealed = sealed, .content_key = content_key, .generation = 1, .rend = rend, .wire_total = wire_total };
+    var src_wrong = src_no_mp;
+
+    // Different servers so each probe owns its drip clock.
+    var srv_a = try net.IpAddress.listen(&net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) }, io, .{ .reuse_address = true });
+    defer srv_a.deinit(io);
+    var srv_b = try net.IpAddress.listen(&net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) }, io, .{ .reuse_address = true });
+    defer srv_b.deinit(io);
+
+    var result_a: ?ConnError = null;
+    var result_b: ?ConnError = null;
+    var stop_a = std.atomic.Value(bool).init(false);
+    var stop_b = std.atomic.Value(bool).init(false);
+    const worker_a = try std.Thread.spawn(.{}, acceptServePrivate, .{ io, alloc, &srv_a, &src_no_mp, &wire_mac, 1500, 1, &stop_a, &result_a });
+    defer worker_a.join();
+    const worker_b = try std.Thread.spawn(.{}, acceptServePrivate, .{ io, alloc, &srv_b, &src_wrong, &wire_mac, 1500, 1, &stop_b, &result_b });
+    defer worker_b.join();
+
+    // Probe 1: a plain (public-style) dial — no `mp` on the wire. The
+    // seeder answers NOTHING (the requestMeta read times out and the
+    // peer is indistinguishable from a slow one).
+    const addr_a = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = srv_a.socket.address.ip4.port };
+    {
+        var conn = try Conn.dial(alloc, io, .{ .msg_timeout_ms = 400 }, addr_a, rend);
+        defer conn.close();
+        try testing.expectError(error.Timeout, torrentMetaExchange(&conn, 400));
+    }
+    // Probe 2: the right dial shape but a capability the seeder did
+    // not mint — the proof covers different bytes and the gate drops.
+    const wrong_S = [_]u8{0xEE} ** 32;
+    const wrong_mac = privacy.wireMac(&wrong_S);
+    const addr_b = dht_mod.Addr{ .ip = .{ 127, 0, 0, 1 }, .port = srv_b.socket.address.ip4.port };
+    {
+        var conn = try Conn.dialPrivate(alloc, io, .{ .msg_timeout_ms = 400 }, addr_b, rend, &wrong_mac);
+        defer conn.close();
+        try testing.expectError(error.Timeout, torrentMetaExchange(&conn, 400));
+    }
+    // Both probes were drip-fed drops: served nothing, delayed, closed.
+    try testing.expectEqual(@as(usize, 1), src_no_mp.r4_refused);
+    try testing.expectEqual(@as(usize, 1), src_wrong.r4_refused);
+    // R4 discipline: the public-style probe carried NO `mp` at all
+    // (a public swarm must never send it), while the wrong-capability
+    // probe DID carry one — refused for its bytes, not for its shape.
+    try testing.expectEqual(@as(usize, 0), src_no_mp.saw_mp);
+    try testing.expectEqual(@as(usize, 1), src_wrong.saw_mp);
 }
