@@ -42,6 +42,7 @@ pub const Options = struct {
     /// Extra rescan diagnostics (binary sets it from GT_RESCAN_TRACE).
     rescan_trace: bool = false,
     peer_port: u16 = 0,
+    advertised_port: ?u16 = null,
     bootstrap: []const dht_mod.Addr = &.{},
     identity: *const bep44.Identity,
     seq_store: *profile_mod.SeqStore,
@@ -462,6 +463,10 @@ fn appendPrivateRepo(d: *Daemon, out: *std.ArrayList([]u8), full: []const u8) !v
     try out.append(d.alloc, copy);
 }
 
+pub fn advertisedPort(d: *Daemon) u16 {
+    return d.opts.advertised_port orelse ownPeerPortOf(d);
+}
+
 pub fn ownPeerPortOf(d: *Daemon) u16 {
     return switch (d.server.socket.address) {
         .ip4 => |a| a.port,
@@ -581,7 +586,7 @@ pub fn scanAndAnnounceOpt(d: *Daemon, publish_items: bool) !usize {
             // the profile map is refname-keyed either way, so old
             // consumers read it without caring.
             const object_id = oid.Id.parse(ref.sha_hex) catch continue;
-            _ = d.dht.announcePeer(object_id.rendezvous(), ownPeerPortOf(d)) catch 0;
+            _ = d.dht.announcePeer(object_id.rendezvous(), advertisedPort(d)) catch 0;
             d.mu.lockUncancelable(d.io);
             defer d.mu.unlock(d.io);
             if (!d.announced.contains(object_id)) {
@@ -699,7 +704,7 @@ fn dirForExported(ctx: *anyopaque, repo: []const u8, buf: []u8) ?[]const u8 {
 /// reannounceLoop's.
 fn pushAdopted(seeder: *publish_mod.Seeder, updates: []const publish_mod.Update) void {
     const d: *Daemon = @ptrCast(@alignCast(seeder.resolver.ctx));
-    const own_peer = ownPeerPortOf(d);
+    const own_peer = advertisedPort(d);
     for (updates) |*u| {
         const object_id = oid.Id.parse(u.sha_hex) catch continue;
         _ = d.dht.announcePeer(object_id.rendezvous(), own_peer) catch 0;
@@ -768,7 +773,7 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
     // R1: the private announce says only "this swarm has a seeder";
     // announce_peer(rendezvous, port), no payload, no sha.
     rescanTrace(d.io, "private announce + keyring gate {d}", .{pe.generation});
-    _ = d.dht.announcePeer(rend, ownPeerPortOf(d)) catch 0;
+    _ = d.dht.announcePeer(rend, advertisedPort(d)) catch 0;
 
     rescanTrace(d.io, "private announce done", .{});
     try keyringPublish(d, pe);
@@ -1063,7 +1068,7 @@ fn buildPackEntry(d: *Daemon, repo_dir: []const u8, object_id: oid.Id) BuildErro
     // consumers (magnet clones, eventually third-party clients) can
     // find the seeder by its infohash. Unlocked: a slow announce must
     // not hold the cache.
-    const own_peer = ownPeerPortOf(d);
+    const own_peer = advertisedPort(d);
     _ = d.dht.announcePeer(meta.infohash, own_peer) catch 0;
 }
 
@@ -1208,7 +1213,7 @@ pub fn reannounceLoop(d: *Daemon, loop_io: Io) void {
             n_rends += 1;
         }
         d.mu.unlock(d.io);
-        const own_peer = ownPeerPortOf(d);
+        const own_peer = advertisedPort(d);
         for (pack_ihs[0..n_packs]) |ih| {
             _ = d.dht.announcePeer(ih, own_peer) catch 0;
         }

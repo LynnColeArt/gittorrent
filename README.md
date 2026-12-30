@@ -237,6 +237,29 @@ Fetch is complete and the write path works end to end: peer
 publications a seeder adopts under a key allowlist, pushed through
 plain `git push gittorrent://…` (docs/PUSH-PATH.md).
 
+## Reach a seeder across networks
+
+Use a reachable IPv4 address and the UDP port in the seeder's
+`gt: dht-port` banner as the bootstrap endpoint. Peers also need TCP
+access to `gt: peer-port`. For direct exposure or same-port forwarding,
+set `GT_DHT_PORT` and `GT_PEER_PORT` to fixed local ports.
+
+To request [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html) mappings,
+set `GT_NAT_PMP_GATEWAY` to the trusted gateway's IPv4 address before
+launching the daemon. Leave it unset to avoid opening ports. The daemon
+requests 120-second UDP and TCP leases and reports the assigned external
+ports. It renews halfway through the shorter lease. A failed request
+prevents startup. A lost or reassigned lease stops the seeder. Restart
+and redistribute the bootstrap endpoint if it changes. Mappings expire
+at the gateway after shutdown. This requires support at the gateway and
+does not bypass an upstream NAT or a firewall.
+
+DHT readers retry timed-out item and peer queries up to twice with
+fresh transaction IDs. Mutable writes remain single-shot. The Hav
+integration suite checks routed discovery and sync, NAT-PMP with port
+translation and packet loss, and direct connectivity between two
+public hosts.
+
 ## Discover public projects
 
 Run `gt discover --via 127.0.0.1:6881 --json` with a reachable bootstrap

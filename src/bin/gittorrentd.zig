@@ -11,6 +11,7 @@
 //!                    whatever the payload
 //!   GT_BOOTSTRAP     optional "ip:port,..." DHT bootstrap nodes
 //!   GT_DHT_PORT      UDP listen port (default: ephemeral)
+//!   GT_NAT_PMP_GATEWAY   opt into NAT-PMP at this IPv4 gateway
 //!   GT_PEER_PORT     TCP peer-wire port (default: ephemeral)
 //!   GT_REANNOUNCE_MS  rescan + DHT re-announce cadence (default 900000; 0 off)
 //!   GT_ACTOR_KEY_FILE 32-byte Hubnot actor ed25519 seed (MUST already
@@ -171,6 +172,12 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         .share_file = if (map.get("GT_SHARE_FILE")) |v| v else "",
     });
     try daemon_mod.attachPushPolicy(&d, push_keys);
+    var dht_port = d.dht.self_addr.port;
+    if (map.get("GT_NAT_PMP_GATEWAY")) |gateway| {
+        const ports = try @import("core").nat_pmp.start(io, gateway, .{ .udp = dht_port, .tcp = daemon_mod.ownPeerPortOf(&d) });
+        dht_port = ports.udp;
+        d.opts.advertised_port = ports.tcp;
+    }
     try d.dht.start();
     if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);
     const announced_n = daemon_mod.scanAndAnnounce(&d) catch |e| {
@@ -191,8 +198,6 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     }
 
     // Discovery lines for operators and the e2e harness.
-    _ = daemon_mod.ownPeerPortOf(&d);
-    const dht_port = d.dht.self_addr.port;
     var line_buf: [128]u8 = undefined;
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: dht-port {d}\n", .{dht_port}));
     if (d.root_key_hex) |key| {
@@ -204,7 +209,7 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     if (push_keys.len > 0) {
         try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: push-keys {d}\n", .{push_keys.len}));
     }
-    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: peer-port {d}\n", .{daemon_mod.ownPeerPortOf(&d)}));
+    try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: peer-port {d}\n", .{daemon_mod.advertisedPort(&d)}));
     try Io.File.writeStreamingAll(Io.File.stdout(), io, try std.fmt.bufPrint(&line_buf, "gt: serving\n", .{}));
     // Periodic rescan + re-announce keeps long-lived repos and their
     // pack torrents discoverable (and picks up tags made after start).

@@ -168,6 +168,7 @@ pub const GetPeersResult = struct {
 
 /// Candidate for the iterative lookup.
 pub const Candidate = struct {
+    retries: u8 = 0,
     profile: ?NodeId = null,
     addr: Addr,
     id: NodeId,
@@ -713,6 +714,27 @@ pub const Dht = struct {
         args: bencode.Value,
         timeout_ms: u64,
     ) RpcError!bencode.Value {
+        // Retry idempotent reads with fresh transaction IDs. Keep writes
+        // single-shot so a lost acknowledgement cannot replay an update.
+        if (std.mem.eql(u8, method, "get") or std.mem.eql(u8, method, "find_node")) {
+            for ([_]u64{ 300, 600 }) |wait| {
+                return self.exchange(arena, to, method, args, @min(timeout_ms, wait)) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    else => return err,
+                };
+            }
+        }
+        return self.exchange(arena, to, method, args, timeout_ms);
+    }
+
+    fn exchange(
+        self: *Dht,
+        arena: std.mem.Allocator,
+        to: Addr,
+        method: []const u8,
+        args: bencode.Value,
+        timeout_ms: u64,
+    ) RpcError!bencode.Value {
         if (trace_on and std.mem.eql(u8, method, "put")) {
             var tb: [80]u8 = undefined;
             const l = std.fmt.bufPrint(&tb, "gt: rpcCall put to port {d}\n", .{to.port}) catch "gt: rpcCall put\n";
@@ -956,7 +978,13 @@ pub const Dht = struct {
                 }
             }
             for (open.items) |o| {
-                if (batch_timed_out) self.evictNode(cands.items[o.cand].addr);
+                if (batch_timed_out) {
+                    const candidate = &cands.items[o.cand];
+                    if (candidate.retries < 2) {
+                        candidate.retries += 1;
+                        candidate.queried = false;
+                    } else self.evictNode(candidate.addr);
+                }
                 self.rpcDrop(o.ticket);
             }
             if (stop_on_values and peers.items.len > 0) break;
