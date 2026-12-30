@@ -8,8 +8,11 @@ cd "$(dirname "$0")"
 BIN="$PWD/zig-out/bin"
 ROOT="$(mktemp -d /tmp/gt-e2e-XXXXXX)"
 cleanup() {
+    if [ -n "${DAEMON_PID:-}" ]; then
+        kill "$DAEMON_PID" 2>/dev/null || true
+        wait "$DAEMON_PID" 2>/dev/null || true
+    fi
     if [ -f /tmp/KEEP_E2E_ROOT ]; then echo "E2E scratch kept: $ROOT"; return; fi
-    kill "$DAEMON_PID" 2>/dev/null 2>&1 || true
     [ -f "$ROOT/stderr.log" ] && tail -3 "$ROOT/stderr.log" || true
     [ -f "$ROOT/daemon.log" ] && tail -5 "$ROOT/daemon.log" || true
     echo "--- export markers:"; find "$ROOT" -name "git-daemon-export-ok" 2>/dev/null
@@ -87,17 +90,12 @@ chmod 600 "$ROOT/sec-repo/.git/gittorrent-capability"
 : > "$ROOT/sec-repo/.git/gittorrent-shares"
 
 # 2. the daemon
-if command -v strace >/dev/null 2>&1; then
-    env GT_ROOT="$ROOT" GT_STATE_FILE="$ROOT/seqs.txt" GT_IDENTITY_FILE="$ROOT/identity.seed" \
-        GT_ACTOR_KEY_FILE="$ROOT/actor.seed" GT_PUSH_KEYS="$PUSHER_KEY" \
-        GT_PACK_CACHE="$ROOT/packs" GT_REANNOUNCE_MS=5000 GT_RESCAN_TRACE=1 \
-        strace -f -tt -o "$ROOT/dht.trace" "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
-else
-    env GT_ROOT="$ROOT" GT_STATE_FILE="$ROOT/seqs.txt" GT_IDENTITY_FILE="$ROOT/identity.seed" \
-        GT_ACTOR_KEY_FILE="$ROOT/actor.seed" GT_PUSH_KEYS="$PUSHER_KEY" \
-        GT_PACK_CACHE="$ROOT/packs" GT_REANNOUNCE_MS=5000 GT_RESCAN_TRACE=1 \
-        "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
-fi
+# Own the daemon directly. Killing a tracing wrapper can leave the
+# seeder running after the fixture directory is gone.
+env GT_ROOT="$ROOT" GT_STATE_FILE="$ROOT/seqs.txt" GT_IDENTITY_FILE="$ROOT/identity.seed" \
+    GT_ACTOR_KEY_FILE="$ROOT/actor.seed" GT_PUSH_KEYS="$PUSHER_KEY" GT_BOOTSTRAP="" \
+    GT_PACK_CACHE="$ROOT/packs" GT_REANNOUNCE_MS=5000 GT_RESCAN_TRACE=1 \
+    "$BIN/gittorrentd" > "$ROOT/daemon.log" 2>&1 &
 DAEMON_PID=$!
 
 # 3. wait for the discovery lines
