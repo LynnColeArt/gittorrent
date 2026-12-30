@@ -30,7 +30,6 @@
 
 const std = @import("std");
 const Io = std.Io;
-const net = std.Io.net;
 
 const bencode = @import("bencode.zig");
 const dht_mod = @import("dht.zig");
@@ -262,7 +261,7 @@ pub fn publish(
 
     var pack_ih: ?[id_len]u8 = null;
     for (res.peers) |peer| {
-        const dest = dht_mod.Addr{ .ip = peer.addr.ip, .port = peer.addr.port };
+        const dest = peer.addr;
         var conn = wire.Conn.dial(alloc, io, .{ .msg_timeout_ms = 3_000 }, dest, sha20) catch continue;
         defer conn.close();
         pack_ih = wire.requestPackTorrent(&conn, head_hex) catch |e| {
@@ -474,23 +473,21 @@ fn gatherAddrs(
     for (res.peers) |peer| {
         var dup = false;
         for (out.items) |a| {
-            dup = std.mem.eql(u8, &a.ip, &peer.addr.ip) and a.port == peer.addr.port;
+            dup = a.eql(peer.addr);
             if (dup) break;
         }
-        if (!dup) try out.append(arena, .{ .ip = peer.addr.ip, .port = peer.addr.port });
+        if (!dup) try out.append(arena, peer.addr);
     }
     // x.pe hints as fallback when the DHT came up empty for us.
     if (out.items.len == 0) {
         for (params.peer_hints) |hint| {
-            const colon = std.mem.lastIndexOfScalar(u8, hint, ':') orelse continue;
-            const port = std.fmt.parseInt(u16, hint[colon + 1 ..], 10) catch continue;
-            const ip4 = net.Ip4Address.parse(hint[0..colon], port) catch continue;
+            const endpoint = dht_mod.Addr.parse(hint) catch continue;
             var dup = false;
             for (out.items) |a| {
-                dup = std.mem.eql(u8, &a.ip, &ip4.bytes) and a.port == ip4.port;
+                dup = a.eql(endpoint);
                 if (dup) break;
             }
-            if (!dup) try out.append(arena, .{ .ip = ip4.bytes, .port = ip4.port });
+            if (!dup) try out.append(arena, endpoint);
         }
     }
 }

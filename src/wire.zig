@@ -370,7 +370,7 @@ pub const Conn = struct {
         infohash: [id_len]u8,
         wire_mac: ?*const [32]u8,
     ) ConnError!Conn {
-        const dest = net.IpAddress{ .ip4 = .{ .bytes = addr.ip, .port = addr.port } };
+        const dest = addr.socket();
         const stream = try net.IpAddress.connect(&dest, io, .{ .mode = .stream });
         var conn = Conn{
             .peer_addr = addr,
@@ -2356,16 +2356,15 @@ fn sweepOnce(
         }
     };
 
+    var selected: [max_fetch_peers]dht_mod.Addr = undefined;
     var used: usize = 0;
-    for (addrs) |addr| {
+    peers: for (addrs) |addr| {
         if (used == max_fetch_peers) break;
-        var dup = false;
-        for (0..used) |j| {
-            dup = std.mem.eql(u8, &addrs[j].ip, &addr.ip) and addrs[j].port == addr.port;
-            if (dup) break;
+        for (selected[0..used]) |active| {
+            if (active.eql(addr)) continue :peers;
         }
-        if (dup) continue;
         threads[used] = std.Thread.spawn(.{}, sweepWorker, .{ &sw, addr, pack_infohash }) catch continue;
+        selected[used] = addr;
         used += 1;
     }
     if (used == 0) return error.NoPeers;

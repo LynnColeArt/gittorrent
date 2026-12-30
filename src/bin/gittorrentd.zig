@@ -11,6 +11,8 @@
 //!                    whatever the payload
 //!   GT_BOOTSTRAP     optional "ip:port,..." DHT bootstrap nodes
 //!   GT_DHT_PORT      UDP listen port (default: ephemeral)
+//!   GT_IPV6          1 selects an IPv6 listener
+//!   GT_RELAY_SSH     SSH destination for relay-only or NAT-PMP fallback
 //!   GT_NAT_PMP_GATEWAY   opt into NAT-PMP at this IPv4 gateway
 //!   GT_PEER_PORT     TCP peer-wire port (default: ephemeral)
 //!   GT_REANNOUNCE_MS  rescan + DHT re-announce cadence (default 900000; 0 off)
@@ -62,7 +64,8 @@ pub fn parsePushKeys(alloc: std.mem.Allocator, raw: []const u8) ![]const [32]u8 
     return keys.toOwnedSlice(alloc);
 }
 
-pub fn main(init: std.process.Init) !void {    const io = init.io;
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     const alloc = init.gpa;
 
     const map = init.environ_map;
@@ -154,13 +157,21 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     var bootstrap: []dht_mod.Addr = &.{};
     if (opt_bootstrap.len > 0) bootstrap = try dht_mod.parseAddrList(alloc, opt_bootstrap);
 
+    const ipv6 = std.mem.eql(u8, map.get("GT_IPV6") orelse "", "1") or (bootstrap.len > 0 and bootstrap[0].ip6 != null);
+    if (ipv6 and (map.get("GT_NAT_PMP_GATEWAY") != null or (bootstrap.len > 0 and bootstrap[0].ip6 == null))) return error.BadAddressFamily;
+    const relay = map.get("GT_RELAY_SSH");
+    const gateway = map.get("GT_NAT_PMP_GATEWAY");
+    if (relay != null and (ipv6 or bootstrap.len != 0)) return error.RelayNeedsIsolatedIPv4;
+    const relay_only = relay != null and gateway == null;
     var d = try daemon_mod.Daemon.init(alloc, io, .{
+        .ipv6 = ipv6,
+        .local_only = relay_only,
         .rescan_trace = rescan_trace_opt,
         .root = opt_root,
         .only_repo = map.get("GT_ONLY_REPO"),
         .listed = std.mem.eql(u8, map.get("GT_LISTED") orelse "", "1"),
-        .dht_port = opt_dht_port,
-        .peer_port = opt_peer_port,
+        .dht_port = if (relay_only) 0 else opt_dht_port,
+        .peer_port = if (relay_only) 0 else opt_peer_port,
         .bootstrap = bootstrap,
         .identity = identity,
         .seq_store = seq_store,
@@ -173,10 +184,21 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
     });
     try daemon_mod.attachPushPolicy(&d, push_keys);
     var dht_port = d.dht.self_addr.port;
-    if (map.get("GT_NAT_PMP_GATEWAY")) |gateway| {
-        const ports = try @import("core").nat_pmp.start(io, gateway, .{ .udp = dht_port, .tcp = daemon_mod.ownPeerPortOf(&d) });
+    const local_peer = daemon_mod.ownPeerPortOf(&d);
+    const mapped = if (gateway) |addr| @import("core").nat_pmp.start(io, addr, .{ .udp = dht_port, .tcp = local_peer }) catch |err| blk: {
+        if (relay == null) return err;
+        std.log.warn("NAT-PMP unavailable ({t}), trying SSH relay", .{err});
+        break :blk null;
+    } else null;
+    if (mapped) |ports| {
         dht_port = ports.udp;
         d.opts.advertised_port = ports.tcp;
+        try Io.File.writeStreamingAll(Io.File.stdout(), io, "gt: nat-pmp\n");
+    } else if (relay) |host| {
+        const ports = try @import("core").relay.start(alloc, io, &d.dht, host, local_peer, .{ .udp = opt_dht_port, .tcp = opt_peer_port });
+        dht_port = ports.udp;
+        d.opts.advertised_port = ports.tcp;
+        try Io.File.writeStreamingAll(Io.File.stdout(), io, "gt: ssh-relay\n");
     }
     try d.dht.start();
     if (bootstrap.len > 0) _ = try d.dht.bootstrap(bootstrap);

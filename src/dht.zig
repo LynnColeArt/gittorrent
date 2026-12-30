@@ -18,7 +18,7 @@
 //!   - rotating response tokens (sha1 over secret + epoch + address)
 //!
 //! Scope notes (deliberate, tracked in docs/PLAN.md):
-//!   - IPv4 only; compact IPv6 nodes/peers arrive with M6.
+//!   - IPv4 or IPv6 per socket, including compact nodes6 and peer addresses.
 //!   - BEP 44 (mutable items for the signed user profile) is M4 and
 //!     extends, not replaces, this message layer.
 //!   - The routing table is a bounded list, not a bucket tree;
@@ -44,21 +44,46 @@ pub const NodeId = [node_id_len]u8;
 pub const Token = [token_len]u8;
 
 pub const Addr = struct {
-    ip: [4]u8,
+    ip: [4]u8 = @splat(0),
+    ip6: ?[16]u8 = null,
     port: u16,
 
     pub fn eql(a: Addr, b: Addr) bool {
-        return a.port == b.port and std.mem.eql(u8, &a.ip, &b.ip);
+        return std.meta.eql(a, b);
     }
 
-    /// Hashable identity for dedup sets.
-    pub fn key(a: Addr) u64 {
-        const be_ip = std.mem.readInt(u32, &a.ip, .big);
-        return (@as(u64, be_ip) << 16) | a.port;
+    pub fn socket(a: Addr) net.IpAddress {
+        if (a.ip6) |v6| return .{ .ip6 = .{ .bytes = v6, .port = a.port } };
+        return .{ .ip4 = .{ .bytes = a.ip, .port = a.port } };
+    }
+
+    fn bytes(a: *const Addr) []const u8 {
+        if (a.ip6) |*v6| return v6;
+        return &a.ip;
+    }
+
+    fn nodesField(a: Addr) []const u8 {
+        return if (a.ip6 != null) "nodes6" else "nodes";
+    }
+
+    fn withPort(a: Addr, port: u16) Addr {
+        return .{ .ip = a.ip, .ip6 = a.ip6, .port = port };
+    }
+
+    pub fn parse(part: []const u8) !Addr {
+        const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse return error.BadBootstrap;
+        const port = std.fmt.parseInt(u16, part[colon + 1 ..], 10) catch return error.BadBootstrap;
+        if (port == 0) return error.BadBootstrap;
+        if (colon > 2 and part[0] == '[' and part[colon - 1] == ']') {
+            const v6 = net.Ip6Address.parse(part[1 .. colon - 1], port) catch return error.BadBootstrap;
+            return .{ .ip6 = v6.bytes, .port = port };
+        }
+        const v4 = net.Ip4Address.parse(part[0..colon], port) catch return error.BadBootstrap;
+        return addrFromIp4(v4);
     }
 };
 
-/// Parses "a.b.c.d:port,..." lists (config/env bootstrap).
+/// One family per DHT instance. IPv6 endpoints use [address]:port.
 pub fn parseAddrList(alloc: std.mem.Allocator, raw: []const u8) ![]Addr {
     var addrs: std.ArrayList(Addr) = .empty;
     errdefer addrs.deinit(alloc);
@@ -66,10 +91,9 @@ pub fn parseAddrList(alloc: std.mem.Allocator, raw: []const u8) ![]Addr {
     while (it.next()) |part_raw| {
         const part = std.mem.trim(u8, part_raw, " \t");
         if (part.len == 0) continue;
-        const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse return error.BadBootstrap;
-        const port = std.fmt.parseInt(u16, part[colon + 1 ..], 10) catch return error.BadBootstrap;
-        const ip4 = net.Ip4Address.parse(part[0..colon], port) catch return error.BadBootstrap;
-        try addrs.append(alloc, .{ .ip = ip4.bytes, .port = ip4.port });
+        const addr = try Addr.parse(part);
+        if (addrs.items.len != 0 and (addr.ip6 != null) != (addrs.items[0].ip6 != null)) return error.BadBootstrap;
+        try addrs.append(alloc, addr);
     }
     if (addrs.items.len == 0) return error.BadBootstrap;
     return addrs.toOwnedSlice(alloc);
@@ -247,9 +271,9 @@ pub const Dht = struct {
 
     pub fn init(alloc: std.mem.Allocator, io: Io, bind: net.IpAddress, cfg: Config) !Dht {
         const socket = try net.IpAddress.bind(&bind, io, .{ .mode = .dgram });
-        const ip4 = switch (socket.address) {
-            .ip4 => |a| a,
-            .ip6 => return error.AddressFamilyUnsupported,
+        const local: Addr = switch (socket.address) {
+            .ip4 => |a| addrFromIp4(a),
+            .ip6 => |a| .{ .ip6 = a.bytes, .port = a.port },
         };
         var id: NodeId = undefined;
         io.random(&id);
@@ -261,7 +285,7 @@ pub const Dht = struct {
             .io = io,
             .cfg = cfg,
             .socket = socket,
-            .self_addr = .{ .ip = ip4.bytes, .port = ip4.port },
+            .self_addr = local,
             .id = id,
             .secret = secret,
         };
@@ -436,7 +460,7 @@ pub const Dht = struct {
 
         const from_addr: Addr = switch (from) {
             .ip4 => |ip4| addrFromIp4(ip4),
-            else => return, // IPv4-only until M6
+            .ip6 => |a| .{ .ip6 = a.bytes, .port = a.port },
         };
 
         const v = bencode.decode(arena, data) catch return;
@@ -444,21 +468,29 @@ pub const Dht = struct {
         const y = dictStr(v, "y") orelse return;
 
         if (std.mem.eql(u8, y, "q")) {
-            try self.handleQuery(arena, from_addr, v, tid);
+            const response = try self.handleQuery(arena, from_addr, v, tid, false);
+            self.sendTo(from_addr, response) catch {};
         } else if (std.mem.eql(u8, y, "r") or std.mem.eql(u8, y, "e")) {
             self.deliverResponse(data, tid);
         }
         // Unknown KRPC message types are ignored.
     }
 
-    fn handleQuery(self: *Dht, arena: std.mem.Allocator, from: Addr, msg: bencode.Value, tid: []const u8) QueryError!void {
+    pub fn relayReply(self: *Dht, arena: std.mem.Allocator, data: []u8) ![]const u8 {
+        const msg = try bencode.decode(arena, data);
+        const tid = dictStr(msg, "t") orelse return error.Malformed;
+        if (!std.mem.eql(u8, dictStr(msg, "y") orelse return error.Malformed, "q")) return error.Malformed;
+        return self.handleQuery(arena, .{ .port = 0 }, msg, tid, true);
+    }
+
+    fn handleQuery(self: *Dht, arena: std.mem.Allocator, from: Addr, msg: bencode.Value, tid: []const u8, relayed: bool) QueryError![]const u8 {
         const method = dictStr(msg, "q") orelse return error.Malformed;
         const args = dictGet(msg, "a") orelse return error.Malformed;
         const their_id = try nodeIdOf(args);
 
         // BEP 43: avoid routing future lookups to departed CLI clients.
         const ro = dictGet(msg, "ro");
-        if (ro == null or ro.? != .int or ro.?.int != 1)
+        if (!relayed and (ro == null or ro.? != .int or ro.?.int != 1))
             self.insertNode(.{ .id = their_id, .addr = from, .last_seen_ms = nowMs(self.io) });
 
         var out: std.ArrayList(u8) = .empty;
@@ -472,7 +504,7 @@ pub const Dht = struct {
             const near = try arena.alloc(RemoteNode, self.cfg.response_k + 1);
             const n = self.closestInto(near, target);
             const nodes = try compactNodes(arena, withoutSelf(near[0..n], from));
-            const r = try findNodeReply(arena, self.id, nodes);
+            const r = try findNodeReply(arena, self.id, nodes, from.nodesField());
             try appendResponse(arena, &out, tid, r);
         } else if (std.mem.eql(u8, method, "get_peers")) {
             const infohash = try infoHashOf(args);
@@ -482,7 +514,7 @@ pub const Dht = struct {
             {
                 const local = try localPeers(self, arena, infohash);
                 if (local.len > 0) {
-                    vals = try compactPeerValues(arena, local);
+                    vals = try compactPeerValues(arena, local, relayed);
                 } else {
                     // Never hand a node its own address back.
                     const near = try arena.alloc(RemoteNode, self.cfg.response_k + 1);
@@ -493,20 +525,21 @@ pub const Dht = struct {
             self.mu.lockUncancelable(self.io);
             const hint = if (std.mem.eql(u8, &infohash, &catalog_target)) self.listed_profile else null;
             self.mu.unlock(self.io);
-            const r = try getPeersReply(arena, self.id, token, vals, nodes, hint);
+            const r = try getPeersReply(arena, self.id, token, vals, nodes, hint, from.nodesField());
             try appendResponse(arena, &out, tid, r);
         } else if (std.mem.eql(u8, method, "announce_peer")) {
+            if (relayed) return error.Malformed;
             try self.handleAnnounce(arena, from, args, tid, &out);
         } else if (std.mem.eql(u8, method, "get")) {
             try self.handleMutableGet(arena, from, args, tid, &out);
         } else if (std.mem.eql(u8, method, "put")) {
+            if (relayed) return error.Malformed;
             try self.handleMutablePut(arena, from, args, tid, &out);
         } else {
             try appendError(arena, &out, tid, 204, "method unknown");
         }
 
-        // Server-side delivery failures are non-fatal by definition.
-        self.sendTo(from, out.items) catch {};
+        return out.toOwnedSlice(arena);
     }
 
     fn handleAnnounce(
@@ -537,7 +570,7 @@ pub const Dht = struct {
             try appendError(arena, out, tid, 203, "no port");
             return;
         }
-        self.storePeer(infohash, .{ .addr = .{ .ip = from.ip, .port = port }, .added_ms = nowMs(self.io) });
+        self.storePeer(infohash, .{ .addr = from.withPort(port), .added_ms = nowMs(self.io) });
         const r = try pingReply(arena, self.id);
         try appendResponse(arena, out, tid, r);
     }
@@ -566,7 +599,7 @@ pub const Dht = struct {
     // ------------------------------------------------------------------
 
     fn sendTo(self: *Dht, to: Addr, bytes: []const u8) net.Socket.SendError!void {
-        const dest = net.IpAddress{ .ip4 = .{ .bytes = to.ip, .port = to.port } };
+        const dest = to.socket();
         try self.socket.send(self.io, &dest, bytes);
     }
 
@@ -812,18 +845,18 @@ pub const Dht = struct {
         const arena = arena_state.allocator();
 
         var peers: std.ArrayList(PeerEntry) = .empty;
-        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(Addr, void) = .empty;
         defer seen.deinit(arena);
 
         var cands: std.ArrayList(Candidate) = .empty;
-        var cand_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        var cand_idx: std.AutoHashMapUnmanaged(Addr, usize) = .empty;
         defer cand_idx.deinit(arena);
 
         // Local knowledge first: peers already stored for this hash.
         {
             const local = try localPeers(self, arena, infohash);
             for (local) |p| {
-                try seen.put(arena, p.addr.key(), {});
+                try seen.put(arena, p.addr, {});
                 try peers.append(arena, p);
             }
         }
@@ -954,11 +987,11 @@ pub const Dht = struct {
                 if (dictGet(resp, "values")) |values| {
                     if (values == .list) {
                         for (values.list) |item| {
-                            if (item != .str or item.str.len != compact_peer_len) continue;
+                            if (item != .str or item.str.len != self.self_addr.bytes().len + 2) continue;
                             var peer_addr = parseCompactPeer(item.str) orelse continue;
-                            if (std.mem.eql(u8, &peer_addr.ip, &.{ 0, 0, 0, 0 }))
-                                peer_addr.ip = cands.items[o.cand].addr.ip;
-                            const key = peer_addr.key();
+                            if (std.mem.allEqual(u8, peer_addr.bytes(), 0))
+                                peer_addr = cands.items[o.cand].addr.withPort(peer_addr.port);
+                            const key = peer_addr;
                             if (seen.contains(key)) continue;
                             try seen.put(arena, key, {});
                             if (peers.items.len < self.cfg.max_lookup_peers) {
@@ -968,9 +1001,9 @@ pub const Dht = struct {
                     }
                 }
 
-                if (dictGet(resp, "nodes")) |nodes_field| {
+                if (dictGet(resp, self.self_addr.nodesField())) |nodes_field| {
                     if (nodes_field == .str) {
-                        const parsed = try parseCompactNodes(arena, nodes_field.str);
+                        const parsed = try parseCompactNodes(arena, nodes_field.str, self.self_addr.ip6 != null);
                         for (parsed) |n| {
                             try addCandidate(arena, &cands, &cand_idx, n.addr, n.id, self.self_addr);
                         }
@@ -1029,9 +1062,8 @@ pub const Dht = struct {
         }
         // A wildcard self-announcement means the responding node's
         // observed address. Never send a remote reader to its own localhost.
-        const self_ip = self.self_addr.ip;
         self.storePeer(infohash, .{
-            .addr = .{ .ip = self_ip, .port = port },
+            .addr = self.self_addr.withPort(port),
             .added_ms = nowMs(self.io),
         });
         return ok;
@@ -1126,14 +1158,13 @@ pub const Dht = struct {
     }
 
     fn tokenForEpoch(self: *Dht, from: Addr, epoch: i64) Token {
-        var content: [12 + 8 + 4 + 2]u8 = undefined;
+        var content: [12 + 8 + 16 + 2]u8 = undefined;
         @memcpy(content[0..12], &self.secret);
         std.mem.writeInt(i64, content[12..20], epoch, .big);
-        @memcpy(content[20..24], &from.ip);
-        content[24] = @intCast(from.port >> 8);
-        content[25] = @intCast(from.port & 0xff);
+        const len = from.bytes().len + 2;
+        encodePeer(content[20..][0..len], from);
         var digest: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(&content, &digest, .{});
+        std.crypto.hash.Sha1.hash(content[0 .. 20 + len], &digest, .{});
         return digest[0..token_len].*;
     }
 
@@ -1165,7 +1196,7 @@ pub const Dht = struct {
         var kvs: std.ArrayList(bencode.KV) = .empty;
         try kvs.append(arena, .{ .key = @constCast("id"), .val = .{ .str = try arena.dupe(u8, &self.id) } });
         try kvs.append(arena, .{ .key = @constCast("token"), .val = .{ .str = try arena.dupe(u8, &token) } });
-        try kvs.append(arena, .{ .key = @constCast("nodes"), .val = .{ .str = try arena.dupe(u8, try compactNodes(arena, near[0..n])) } });
+        try kvs.append(arena, .{ .key = @constCast(self.self_addr.nodesField()), .val = .{ .str = try arena.dupe(u8, try compactNodes(arena, near[0..n])) } });
 
         const known_seq: ?u64 = blk: {
             const q = dictGet(args, "seq");
@@ -1272,15 +1303,15 @@ pub const Dht = struct {
             queried: bool = false,
         };
         var cands: std.ArrayList(Cand) = .empty;
-        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(Addr, void) = .empty;
         defer seen.deinit(arena);
 
         {
             const seed = try arena.alloc(RemoteNode, self.cfg.lookup_alpha * 4);
             const n = self.closestInto(seed, target);
             for (seed[0..n]) |node| {
-                if (seen.contains(node.addr.key())) continue;
-                try seen.put(arena, node.addr.key(), {});
+                if (seen.contains(node.addr)) continue;
+                try seen.put(arena, node.addr, {});
                 try cands.append(arena, .{ .addr = node.addr });
             }
         }
@@ -1326,12 +1357,12 @@ pub const Dht = struct {
                 const their_id = nodeIdOf(resp) catch continue;
                 self.insertNode(.{ .id = their_id, .addr = cands.items[i].addr, .last_seen_ms = nowMs(self.io) });
                 cands.items[i].id = their_id;
-                if (dictGet(resp, "nodes")) |nodes_field| {
+                if (dictGet(resp, self.self_addr.nodesField())) |nodes_field| {
                     if (nodes_field == .str) {
-                        const parsed = try parseCompactNodes(arena, nodes_field.str);
+                        const parsed = try parseCompactNodes(arena, nodes_field.str, self.self_addr.ip6 != null);
                         for (parsed) |p| {
-                            if (seen.contains(p.addr.key())) continue;
-                            try seen.put(arena, p.addr.key(), {});
+                            if (seen.contains(p.addr)) continue;
+                            try seen.put(arena, p.addr, {});
                             try cands.append(arena, .{ .addr = p.addr });
                         }
                     }
@@ -1464,8 +1495,8 @@ pub const Dht = struct {
 
         var best: ?bep44.VerifiedItem = null;
         // `known` dedups candidates, `queried` remembers actual RPCs.
-        var known: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        var queried: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var known: std.AutoHashMapUnmanaged(Addr, void) = .empty;
+        var queried: std.AutoHashMapUnmanaged(Addr, void) = .empty;
         defer known.deinit(arena);
         defer queried.deinit(arena);
 
@@ -1490,7 +1521,7 @@ pub const Dht = struct {
             const n0 = self.closestInto(seed, target.*);
             for (seed[0..n0]) |node| {
                 if (node.addr.eql(self.self_addr)) continue;
-                try known.put(arena, node.addr.key(), {});
+                try known.put(arena, node.addr, {});
                 try candidates.append(arena, node.addr);
             }
         }
@@ -1509,8 +1540,8 @@ pub const Dht = struct {
             const batch_addrs = try arena.dupe(Addr, candidates.items[0..batch]);
             candidates.clearRetainingCapacity();
             for (batch_addrs) |addr| {
-                if (queried.contains(addr.key())) continue;
-                try queried.put(arena, addr.key(), {});
+                if (queried.contains(addr)) continue;
+                try queried.put(arena, addr, {});
                 var tgt_kv: [2]bencode.KV = undefined;
                 tgt_kv[0] = .{ .key = @constCast("target"), .val = .{ .str = try arena.dupe(u8, &target.*) } };
                 tgt_kv[1] = .{ .key = @constCast("seq"), .val = .{ .int = 0 } };
@@ -1521,12 +1552,12 @@ pub const Dht = struct {
                 };
                 const their_id = nodeIdOf(resp) catch continue;
                 self.insertNode(.{ .id = their_id, .addr = addr, .last_seen_ms = nowMs(self.io) });
-                if (dictGet(resp, "nodes")) |nodes_field| {
+                if (dictGet(resp, self.self_addr.nodesField())) |nodes_field| {
                     if (nodes_field == .str) {
-                        const parsed = try parseCompactNodes(arena, nodes_field.str);
+                        const parsed = try parseCompactNodes(arena, nodes_field.str, self.self_addr.ip6 != null);
                         for (parsed) |p| {
-                            if (p.addr.eql(self.self_addr) or known.contains(p.addr.key())) continue;
-                            try known.put(arena, p.addr.key(), {});
+                            if (p.addr.eql(self.self_addr) or known.contains(p.addr)) continue;
+                            try known.put(arena, p.addr, {});
                             try candidates.append(arena, p.addr);
                         }
                     }
@@ -1685,18 +1716,18 @@ fn withoutSelf(nodes: []RemoteNode, exclude: Addr) []RemoteNode {
 fn addCandidate(
     arena: std.mem.Allocator,
     cands: *std.ArrayList(Candidate),
-    cand_idx: *std.AutoHashMapUnmanaged(u64, usize),
+    cand_idx: *std.AutoHashMapUnmanaged(Addr, usize),
     addr: Addr,
     id: NodeId,
     skip: ?Addr,
 ) error{OutOfMemory}!void {
-    if (cand_idx.contains(addr.key())) return;
+    if (cand_idx.contains(addr)) return;
     if (skip) |s| {
         if (s.eql(addr)) return;
     }
     const i = cands.items.len;
     try cands.append(arena, .{ .addr = addr, .id = id });
-    try cand_idx.put(arena, addr.key(), i);
+    try cand_idx.put(arena, addr, i);
 }
 
 // ---------------------------------------------------------------------------
@@ -1769,12 +1800,12 @@ fn pingReply(arena: std.mem.Allocator, id: NodeId) bencode.EncodeError!bencode.V
     }) };
 }
 
-fn findNodeReply(arena: std.mem.Allocator, id: NodeId, nodes: []const u8) bencode.EncodeError!bencode.Value {
+fn findNodeReply(arena: std.mem.Allocator, id: NodeId, nodes: []const u8, field: []const u8) bencode.EncodeError!bencode.Value {
     const id_slice = try arena.dupe(u8, &id);
     const nodes_slice = try arena.dupe(u8, nodes);
     return .{ .dict = try arena.dupe(bencode.KV, &[_]bencode.KV{
         .{ .key = "id", .val = .{ .str = id_slice } },
-        .{ .key = "nodes", .val = .{ .str = nodes_slice } },
+        .{ .key = field, .val = .{ .str = nodes_slice } },
     }) };
 }
 
@@ -1785,6 +1816,7 @@ fn getPeersReply(
     values: []const bencode.Value,
     nodes: []const u8,
     hint: ?NodeId,
+    field: []const u8,
 ) bencode.EncodeError!bencode.Value {
     const id_slice = try arena.dupe(u8, &id);
     const token_slice = try arena.dupe(u8, &token);
@@ -1796,7 +1828,7 @@ fn getPeersReply(
         try kvs.append(arena, .{ .key = "values", .val = .{ .list = values } });
     } else {
         const nodes_slice = try arena.dupe(u8, nodes);
-        try kvs.append(arena, .{ .key = "nodes", .val = .{ .str = nodes_slice } });
+        try kvs.append(arena, .{ .key = field, .val = .{ .str = nodes_slice } });
     }
     return .{ .dict = try kvs.toOwnedSlice(arena) };
 }
@@ -1840,58 +1872,51 @@ fn announceArgs(
 }
 
 fn compactNodes(arena: std.mem.Allocator, nodes: []const RemoteNode) error{OutOfMemory}![]u8 {
-    const out = try arena.alloc(u8, nodes.len * compact_node_len);
+    if (nodes.len == 0) return &.{};
+    const stride = node_id_len + nodes[0].addr.bytes().len + 2;
+    const out = try arena.alloc(u8, nodes.len * stride);
     for (nodes, 0..) |n, i| {
-        const o = out[i * compact_node_len ..][0..compact_node_len];
-        @memcpy(o[0..node_id_len], &n.id);
-        @memcpy(o[20..24], &n.addr.ip);
-        o[24] = @intCast(n.addr.port >> 8);
-        o[25] = @intCast(n.addr.port & 0xff);
+        const record = out[i * stride ..][0..stride];
+        @memcpy(record[0..node_id_len], &n.id);
+        encodePeer(record[node_id_len..], n.addr);
     }
     return out;
 }
 
-fn compactPeerValues(arena: std.mem.Allocator, entries: []const PeerEntry) error{OutOfMemory}![]bencode.Value {
+fn encodePeer(out: []u8, addr: Addr) void {
+    const ip = addr.bytes();
+    @memcpy(out[0..ip.len], ip);
+    std.mem.writeInt(u16, out[ip.len..][0..2], addr.port, .big);
+}
+
+fn compactPeerValues(arena: std.mem.Allocator, entries: []const PeerEntry, relayed: bool) error{OutOfMemory}![]bencode.Value {
     const out = try arena.alloc(bencode.Value, entries.len);
     for (entries, 0..) |e, i| {
-        const bytes = try arena.alloc(u8, compact_peer_len);
-        @memcpy(bytes[0..4], &e.addr.ip);
-        bytes[4] = @intCast(e.addr.port >> 8);
-        bytes[5] = @intCast(e.addr.port & 0xff);
+        const bytes = try arena.alloc(u8, e.addr.bytes().len + 2);
+        encodePeer(bytes, if (relayed) .{ .port = e.addr.port } else e.addr);
         out[i] = .{ .str = bytes };
     }
     return out;
 }
 
-fn parseCompactNodes(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]ParsedNode {
-    if (bytes.len == 0) return &.{};
-    // Trailing garbage is dropped rather than rejecting the message;
-    // real nodes occasionally pad.
-    const count = bytes.len / compact_node_len;
-    if (count == 0) return &.{};
-    const out = try arena.alloc(ParsedNode, count);
-    for (0..count) |i| {
-        const chunk = bytes[i * compact_node_len ..][0..compact_node_len];
-        out[i] = .{
-            .id = chunk[0..node_id_len].*,
-            .addr = .{
-                .ip = chunk[20..24].*,
-                .port = (@as(u16, chunk[24]) << 8) | chunk[25],
-            },
-        };
+fn parseCompactNodes(arena: std.mem.Allocator, bytes: []const u8, v6: bool) error{OutOfMemory}![]ParsedNode {
+    const stride: usize = if (v6) 38 else compact_node_len;
+    const out = try arena.alloc(ParsedNode, bytes.len / stride);
+    for (out, 0..) |*n, i| {
+        const chunk = bytes[i * stride ..][0..stride];
+        n.* = .{ .id = chunk[0..node_id_len].*, .addr = parseCompactPeer(chunk[node_id_len..]) orelse unreachable };
     }
     return out;
 }
 
 fn parseCompactPeer(bytes: []const u8) ?Addr {
-    if (bytes.len != compact_peer_len) return null;
-    return .{
-        .ip = bytes[0..4].*,
-        .port = (@as(u16, bytes[4]) << 8) | bytes[5],
+    return switch (bytes.len) {
+        6 => .{ .ip = bytes[0..4].*, .port = std.mem.readInt(u16, bytes[4..6], .big) },
+        18 => .{ .ip6 = bytes[0..16].*, .port = std.mem.readInt(u16, bytes[16..18], .big) },
+        else => null,
     };
 }
 
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1940,7 +1965,7 @@ test "compact nodes and peers roundtrip" {
     };
     const bytes = try compactNodes(arena, &nodes);
     try testing.expectEqual(nodes.len * compact_node_len, bytes.len);
-    const parsed = try parseCompactNodes(arena, bytes);
+    const parsed = try parseCompactNodes(arena, bytes, false);
     try testing.expectEqual(@as(usize, 2), parsed.len);
     try testing.expectEqual(@as(u16, 6881), parsed[0].addr.port);
     try testing.expectEqual(nodes[1].id[0], parsed[1].id[0]);
@@ -1948,14 +1973,14 @@ test "compact nodes and peers roundtrip" {
 
     // Trailing partial node is dropped, not fatal.
     const padded = try arena.dupe(u8, bytes[0 .. bytes.len - 5]);
-    const parsed2 = try parseCompactNodes(arena, padded);
+    const parsed2 = try parseCompactNodes(arena, padded, false);
     try testing.expectEqual(@as(usize, 1), parsed2.len);
 
     const entries = [_]PeerEntry{
         .{ .addr = .{ .ip = .{ 10, 0, 0, 1 }, .port = 4444 }, .added_ms = 0 },
         .{ .addr = .{ .ip = .{ 10, 0, 0, 2 }, .port = 5555 }, .added_ms = 0 },
     };
-    const vals = try compactPeerValues(arena, &entries);
+    const vals = try compactPeerValues(arena, &entries, false);
     const back = parseCompactPeer(vals[0].str).?;
     try testing.expectEqual(@as(u16, 4444), back.port);
     const junk = parseCompactPeer("abc");
@@ -2085,4 +2110,37 @@ test "read-only helpers learn the publisher without entering its routing table" 
     try testing.expectEqual(@as(usize, 1), try reader.bootstrap(&.{publisher.self_addr}));
     try testing.expectEqual(@as(usize, 1), reader.tableSize());
     try testing.expectEqual(@as(usize, 0), publisher.tableSize());
+}
+
+test "IPv6 compact peers, nodes and bracketed bootstrap endpoints" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const endpoint = try Addr.parse("[2001:db8::1234]:4567");
+    try testing.expectError(error.BadBootstrap, Addr.parse("2001:db8::1234:4567"));
+    try testing.expectError(error.BadBootstrap, parseAddrList(arena, "[::1]:80,127.0.0.1:81"));
+    const bytes = try compactNodes(arena, &.{.{ .id = @splat(1), .addr = endpoint, .last_seen_ms = 0 }});
+    try testing.expectEqual(@as(usize, 38), bytes.len);
+    const nodes = try parseCompactNodes(arena, bytes, true);
+    try testing.expect(nodes[0].addr.eql(endpoint));
+    try testing.expect(parseCompactPeer(bytes[20..]).?.eql(endpoint));
+}
+
+test "relay handles reads without learning routes and refuses mutations" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var node = try Dht.init(testing.allocator, testing.io, .{ .ip4 = net.Ip4Address.loopback(0) }, .{});
+    defer node.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    const args = try pingArgs(arena, @splat(3));
+    try appendQuery(arena, &out, "ab", "ping", args, false);
+    const reply = try node.relayReply(arena, out.items);
+    try testing.expect(reply.len > 0);
+    try testing.expectEqual(@as(usize, 0), node.tableSize());
+    for ([_][]const u8{ "announce_peer", "put" }) |method| {
+        out.clearRetainingCapacity();
+        try appendQuery(arena, &out, "ab", method, args, false);
+        try testing.expectError(error.Malformed, node.relayReply(arena, out.items));
+    }
 }

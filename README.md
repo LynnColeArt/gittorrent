@@ -260,6 +260,34 @@ integration suite checks routed discovery and sync, NAT-PMP with port
 translation and packet loss, and direct connectivity between two
 public hosts.
 
+### IPv6
+
+Run the daemon with `GT_IPV6=1` to seed over IPv6, or give it an IPv6
+bootstrap address. Readers can use `GT_BOOTSTRAP=[2001:db8::2]:46881`.
+Each instance uses one address family. IPv6 routing uses 38-byte
+`nodes6` entries and 18-byte compact peer endpoints. Mixed bootstrap
+lists are rejected. Use a separate IPv4 instance for NAT-PMP or SSH relay.
+
+### Outbound SSH relay
+
+Set `GT_RELAY_SSH=user@relay.example` on a publisher behind inbound
+filtering. Leave `GT_BOOTSTRAP` empty. Without a gateway setting the
+seeder binds to IPv4 loopback and opens an outbound SSH connection.
+With `GT_NAT_PMP_GATEWAY` also set it first tries mapping and uses SSH
+on a startup mapping error. The relay uses `GT_DHT_PORT` and
+`GT_PEER_PORT` on the remote host, or requests ephemeral ports.
+Readers bootstrap against the relay address and reported UDP port.
+
+Use a trusted SSH account with a verified host key, noninteractive
+authentication, Unix socket forwarding and Python 3.11 or newer. The
+remote Python bridge is embedded in the daemon. It forwards DHT reads
+and TCP peer traffic to the publisher. It receives no repository files
+or member keys. The relay can observe endpoints, public data and traffic
+patterns. Sealed payloads stay encrypted. The relay is a single publisher
+endpoint, with no DHT writes or routing through other publishers. Keep
+the seeder running. Losing the session stops publication and requires a
+restart.
+
 ## Discover public projects
 
 Run `gt discover --via 127.0.0.1:6881 --json` with a reachable bootstrap

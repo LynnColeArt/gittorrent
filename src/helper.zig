@@ -69,21 +69,12 @@ pub const HelperError = dht_mod.RpcError || packdriver.DriverError || error{
     Io,
 };
 
-/// Parses "a.b.c.d:port,..." into addresses.
+/// Use the same single-family bootstrap grammar as the daemon.
 pub fn parseBootstrap(alloc: std.mem.Allocator, raw: []const u8) HelperError![]dht_mod.Addr {
-    var addrs: std.ArrayList(dht_mod.Addr) = .empty;
-    errdefer addrs.deinit(alloc);
-    var it = std.mem.splitScalar(u8, raw, ',');
-    while (it.next()) |part_raw| {
-        const part = std.mem.trim(u8, part_raw, " \t");
-        if (part.len == 0) continue;
-        const colon = std.mem.lastIndexOfScalar(u8, part, ':') orelse return error.BadBootstrap;
-        const port = std.fmt.parseInt(u16, part[colon + 1 ..], 10) catch return error.BadBootstrap;
-        const ip4 = net.Ip4Address.parse(part[0..colon], port) catch return error.BadBootstrap;
-        try addrs.append(alloc, .{ .ip = ip4.bytes, .port = ip4.port });
-    }
-    if (addrs.items.len == 0) return error.BadBootstrap;
-    return addrs.toOwnedSlice(alloc);
+    return dht_mod.parseAddrList(alloc, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadBootstrap,
+    };
 }
 
 const UrlKind = union(enum) {
@@ -187,11 +178,11 @@ fn fetchSha(
     for (res.peers) |peer| {
         var dup = false;
         for (addrs[0..n_addrs]) |a| {
-            dup = std.mem.eql(u8, &a.ip, &peer.addr.ip) and a.port == peer.addr.port;
+            dup = a.eql(peer.addr);
             if (dup) break;
         }
         if (dup) continue;
-        addrs[n_addrs] = .{ .ip = peer.addr.ip, .port = peer.addr.port };
+        addrs[n_addrs] = peer.addr;
         n_addrs += 1;
         if (n_addrs == addrs.len) break;
     }
@@ -204,8 +195,9 @@ fn fetchSha(
     // any dead cached peer pays).
     if (n_addrs == 0 and bootstrap_raw.len > 0) {
         const boot_addrs = parseBootstrap(alloc, bootstrap_raw) catch &[_]dht_mod.Addr{};
+        defer alloc.free(boot_addrs);
         for (boot_addrs) |boot| {
-            if (std.mem.eql(u8, &boot.ip, &[_]u8{ 127, 0, 0, 1 }) or std.mem.eql(u8, &boot.ip, &[_]u8{ 0, 0, 0, 0 })) {
+            if (boot.ip6 == null and (std.mem.eql(u8, &boot.ip, &[_]u8{ 127, 0, 0, 1 }) or std.mem.eql(u8, &boot.ip, &[_]u8{ 0, 0, 0, 0 }))) {
                 addrs[n_addrs] = .{ .ip = .{ 127, 0, 0, 1 }, .port = boot.port };
             } else {
                 addrs[n_addrs] = boot;
@@ -232,9 +224,7 @@ fn fetchSha(
         defer conn.close();
         pack_ih = wire.requestPackTorrent(&conn, id.text()) catch |e| {
             var eb: [96]u8 = undefined;
-            const line = std.fmt.bufPrint(&eb, "gt-helper: peer {d}.{d}.{d}.{d}:{d} failed: {any}\n", .{
-                addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3], addr.port, e,
-            }) catch "gt-helper: peer failed\n";
+            const line = std.fmt.bufPrint(&eb, "gt-helper: peer {f} failed: {any}\n", .{ addr.socket(), e }) catch "gt-helper: peer failed\n";
             Io.File.writeStreamingAll(Io.File.stderr(), io, line) catch {};
             continue;
         };
@@ -324,11 +314,11 @@ fn privatePeersOf(node: *dht_mod.Dht, alloc: std.mem.Allocator, rend: *const [20
     for (res.peers) |peer| {
         var dup = false;
         for (addrs.items) |have| {
-            dup = std.mem.eql(u8, &have.ip, &peer.addr.ip) and have.port == peer.addr.port;
+            dup = have.eql(peer.addr);
             if (dup) break;
         }
         if (dup) continue;
-        try addrs.append(alloc, .{ .ip = peer.addr.ip, .port = peer.addr.port });
+        try addrs.append(alloc, peer.addr);
         if (addrs.items.len == 8) break;
     }
     // Discovery can return nothing while a seeder's announce refresh
@@ -336,15 +326,42 @@ fn privatePeersOf(node: *dht_mod.Dht, alloc: std.mem.Allocator, rend: *const [20
     // (same contract as the fetch path).
     if (addrs.items.len == 0) {
         for (bootstrap) |boot| {
-            if (std.mem.eql(u8, &boot.ip, &[_]u8{ 127, 0, 0, 1 }) or std.mem.eql(u8, &boot.ip, &[_]u8{ 0, 0, 0, 0 })) {
+            if (boot.ip6 == null and (std.mem.eql(u8, &boot.ip, &[_]u8{ 127, 0, 0, 1 }) or std.mem.eql(u8, &boot.ip, &[_]u8{ 0, 0, 0, 0 }))) {
                 try addrs.append(alloc, .{ .ip = .{ 127, 0, 0, 1 }, .port = boot.port });
             } else {
-                try addrs.append(alloc, .{ .ip = boot.ip, .port = boot.port });
+                try addrs.append(alloc, boot);
             }
             if (addrs.items.len == 8) break;
         }
     }
     return addrs.toOwnedSlice(alloc);
+}
+
+/// Rotation can race the interval between reading the signed keyring and
+/// fetching sealed metadata. Re-resolve both on a transient miss, before
+/// opening a spool or starting index-pack. A membership refusal is final.
+fn privateSnapshot(
+    node: *dht_mod.Dht,
+    alloc: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    pu: *const privacy.CapabilityUrl,
+    member_secret: *const [32]u8,
+    bootstrap_raw: []const u8,
+) HelperError!struct { peers: []const dht_mod.Addr, meta: wire.MetaPack } {
+    const rend = privacy.rendezvous(&pu.secret);
+    const bootstrap = try parseBootstrap(arena, bootstrap_raw);
+    for (0..3) |attempt| {
+        if (attempt > 0) node.io.sleep(.fromMilliseconds(250), .awake) catch return error.Io;
+        const plan = privatePlanOf(node, arena, pu, member_secret) catch |err| {
+            if (err == error.NoKeyring and attempt < 2) continue;
+            return err;
+        };
+        const peers = privatePeersOf(node, arena, &rend, bootstrap) catch continue;
+        if (peers.len == 0) continue;
+        const meta = wire.torrentFetchMeta(alloc, node.io, peers, &rend, 3000, &plan) orelse continue;
+        return .{ .peers = peers, .meta = meta };
+    }
+    return error.NoPeers;
 }
 
 /// Fetches the private swarm's complete-history pack and lands it in
@@ -370,13 +387,6 @@ fn fetchPrivateSha(
 
     var plan_arena = std.heap.ArenaAllocator.init(alloc);
     defer plan_arena.deinit();
-    const plan = try privatePlanOf(node, plan_arena.allocator(), pu, &member_secret);
-
-    const bootstrap = parseBootstrap(alloc, bootstrap_raw) catch &[_]dht_mod.Addr{};
-    const addrs = privatePeersOf(node, alloc, &rend, bootstrap) catch return error.NoPeers;
-    defer alloc.free(addrs);
-    if (addrs.len == 0) return error.NoPeers;
-
     var path_buf: [512]u8 = undefined;
     const pack_dir = if (git_dir_env.len > 0)
         std.fmt.bufPrint(&path_buf, "{s}/objects/pack", .{git_dir_env}) catch return error.Io
@@ -388,12 +398,13 @@ fn fetchPrivateSha(
     const part_path = std.fmt.bufPrint(&part_buf, "{s}/gt-priv-{s}.pack.part", .{ pack_dir, rend_hex }) catch return error.Io;
     const index_argv = [_][]const u8{ "git", "index-pack", "--stdin" };
     const fetch_mod = @import("fetch.zig");
+    const snapshot = try privateSnapshot(node, alloc, plan_arena.allocator(), pu, &member_secret, bootstrap_raw);
     fetch_mod.fetchPrivatePackToGit(
         alloc,
         io,
-        addrs,
+        snapshot.peers,
         &rend,
-        &plan,
+        snapshot.meta,
         &index_argv,
         part_path,
         fetch_mod.default_state_suffix,
@@ -648,16 +659,11 @@ fn listRefs(
             try ensureNode(alloc, io, node_slot, bootstrap_raw);
             const node = node_slot.* orelse return error.Io;
             const member_secret = try loadMemberKey(io, member_key_path);
-            var rend = privacy.rendezvous(&pu.secret);
-            _ = &rend;
             const arena = arena_state.allocator();
-            const plan = try privatePlanOf(node, arena, &pu, &member_secret);
-            const bootstrap_lb = parseBootstrap(alloc, bootstrap_raw) catch &[_]dht_mod.Addr{};
-            const addrs = try privatePeersOf(node, alloc, &rend, bootstrap_lb);
-            defer alloc.free(addrs);
-            if (addrs.len == 0) return error.NoPeers;
-            var meta = wire.torrentFetchMeta(alloc, io, addrs, &rend, 3000, &plan) orelse return error.NoPeers;
+            const snapshot = try privateSnapshot(node, alloc, arena, &pu, &member_secret, bootstrap_raw);
+            var meta = snapshot.meta;
             defer meta.free(alloc);
+            const plan = meta.privacy orelse return error.NoKeyring;
             const plain = try privacy.openMetaFrame(arena, meta.bytes, &plan.content_key, false);
             return metainfo_mod.privateRefs(arena, plain);
         },
@@ -698,10 +704,10 @@ pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootst
     const n = try alloc.create(dht_mod.Dht);
     errdefer alloc.destroy(n);
     const local = for (bootstrap) |addr| {
-        if (addr.ip[0] != 127) break false;
+        if (addr.ip6 != null or addr.ip[0] != 127) break false;
     } else true;
-    const bind = if (local) net.Ip4Address.loopback(0) else net.Ip4Address.unspecified(0);
-    n.* = try dht_mod.Dht.init(alloc, io, net.IpAddress{ .ip4 = bind }, .{
+    const bind: net.IpAddress = if (bootstrap[0].ip6 != null) .{ .ip6 = net.Ip6Address.unspecified(0) } else .{ .ip4 = if (local) net.Ip4Address.loopback(0) else net.Ip4Address.unspecified(0) };
+    n.* = try dht_mod.Dht.init(alloc, io, bind, .{
         .read_only = true,
         .rpc_timeout_ms = 2000,
         .recv_drain_ms = 100,
@@ -967,7 +973,7 @@ fn runPushBatch(
         for (res.peers) |peer| {
             var dup = false;
             for (candidates.items) |*c| {
-                if (std.mem.eql(u8, &c.addr.ip, &peer.addr.ip) and c.addr.port == peer.addr.port) dup = true;
+                if (c.addr.eql(peer.addr)) dup = true;
             }
             if (dup) continue;
             try candidates.append(arena, .{ .addr = peer.addr, .sha = sha20 });

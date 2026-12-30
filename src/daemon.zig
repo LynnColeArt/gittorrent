@@ -41,6 +41,8 @@ pub const Options = struct {
     dht_port: u16 = 0,
     /// Extra rescan diagnostics (binary sets it from GT_RESCAN_TRACE).
     rescan_trace: bool = false,
+    ipv6: bool = false,
+    local_only: bool = false,
     peer_port: u16 = 0,
     advertised_port: ?u16 = null,
     bootstrap: []const dht_mod.Addr = &.{},
@@ -165,9 +167,14 @@ pub const Daemon = struct {
     thread: std.Thread = undefined,
     started: bool = false,
 
+    fn listenAddress(opts: Options, port: u16) net.IpAddress {
+        if (opts.ipv6) return .{ .ip6 = net.Ip6Address.unspecified(port) };
+        return .{ .ip4 = if (opts.local_only) net.Ip4Address.loopback(port) else net.Ip4Address.unspecified(port) };
+    }
+
     pub fn init(alloc: std.mem.Allocator, io: Io, opts: Options) !Daemon {
         setRescanTrace(opts.rescan_trace);
-        const bind = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(opts.dht_port) };
+        const bind = listenAddress(opts, opts.dht_port);
         // The DHT runs on a DEDICATED Io worker pool: every rpcCall's
         // timeout must be enforced even when the shared pool the serve
         // threads drain is wedged. A DHT whose timeouts do not fire stops
@@ -178,7 +185,7 @@ pub const Daemon = struct {
         errdefer dht_io_holder.deinit();
         var dht_node = try dht_mod.Dht.init(alloc, dht_io_holder.io(), bind, .{});
         errdefer dht_node.deinit();
-        const peer_addr = net.IpAddress{ .ip4 = net.Ip4Address.unspecified(opts.peer_port) };
+        const peer_addr = listenAddress(opts, opts.peer_port);
         var server = try net.IpAddress.listen(&peer_addr, io, .{ .reuse_address = true });
         errdefer server.deinit(io);
         // The pack cache is a cache, but it is expected to exist while
@@ -470,7 +477,7 @@ pub fn advertisedPort(d: *Daemon) u16 {
 pub fn ownPeerPortOf(d: *Daemon) u16 {
     return switch (d.server.socket.address) {
         .ip4 => |a| a.port,
-        .ip6 => return 0,
+        .ip6 => |a| a.port,
     };
 }
 
@@ -1560,7 +1567,7 @@ fn serveConnIgnoring(conn: *wire.Conn, d: *Daemon) void {
 pub fn stopAndJoin(d: *Daemon) void {
     d.running.store(false, .release);
     {
-        const dest = net.IpAddress{ .ip4 = .{ .bytes = d.selfIp().ip, .port = ownPeerPortOf(d) } };
+        const dest = d.selfIp().socket();
         if (net.IpAddress.connect(&dest, d.io, .{ .mode = .stream })) |_| {
             // Accepted (and dropped) by our own loop; wake complete.
         } else |_| {}
@@ -1577,7 +1584,7 @@ pub fn stopAndJoin(d: *Daemon) void {
 fn selfIp(d: *Daemon) dht_mod.Addr {
     return switch (d.server.socket.address) {
         .ip4 => |a| .{ .ip = a.bytes, .port = a.port },
-        .ip6 => .{ .ip = .{ 0, 0, 0, 0 }, .port = ownPeerPortOf(d) },
+        .ip6 => |a| .{ .ip6 = a.bytes, .port = a.port },
     };
 }
 

@@ -49,7 +49,7 @@ pub fn fetchPackToGit(
 }
 
 /// Private-swarm fetch (R2): the metainfo travels SEALED (flag 0x01)
-/// and is decrypted with the capability-derived content key; pieces
+/// and is decrypted with the member-unwrapped content key; pieces
 /// travel ciphertext under per-piece derived nonces and are verified
 /// (AEAD, then plaintext SHA-1) inside the engine. `part_path` is the
 /// spool file for the PLAINTEXT pack; the spool sidecar pins the
@@ -60,13 +60,12 @@ pub fn fetchPrivatePackToGit(
     io: Io,
     addrs: []const dht_mod.Addr,
     rendezvous: *const [id_len]u8,
-    plan: *const wire.PrivatePlan,
+    meta: wire.MetaPack,
     index_argv: []const []const u8,
     part_path: []const u8,
     state_suffix: []const u8,
     timeout_ms: u64,
 ) FetchError!void {
-    const meta = wire.torrentFetchMeta(alloc, io, addrs, rendezvous, timeout_ms, plan) orelse return error.NoPeers;
     var spool = wire.PieceSpool.open(alloc, io, part_path, state_suffix, meta, rendezvous) catch return error.Io;
     defer spool.deinit();
 

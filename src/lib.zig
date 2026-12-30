@@ -7,6 +7,7 @@
 //! helper, daemon) is deliberately built *on top of* it, not inside it.
 
 pub const bencode = @import("bencode.zig");
+pub const relay = @import("relay.zig");
 pub const nat_pmp = @import("nat_pmp.zig");
 pub const dht = @import("dht.zig");
 pub const bep44 = @import("bep44.zig");
