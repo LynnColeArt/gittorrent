@@ -236,9 +236,19 @@ Experimental protocol, not a stable or hardened multi-tenant system.
 Fetch is complete and the write path works end to end: peer
 publications a seeder adopts under a key allowlist, pushed through
 plain `git push gittorrent://…` (docs/PUSH-PATH.md).
-Visibility research for listed / unlisted / private repositories — capability
-keys, sealed payloads, recipient keyrings — is designed in
-[docs/TRACKERS-AND-VISIBILITY.md](docs/TRACKERS-AND-VISIBILITY.md).
+
+## Discover public projects
+
+Run `gt discover --via 127.0.0.1:6881 --json` with a reachable bootstrap
+peer. Supply a name fragment after `discover` to filter locally. The DHT
+walk collects profile hints and checks the signed listing flag before
+returning project names, object formats, publisher roots and live Magnets.
+Results depend on the peers reached. The walk examines at most 32 roots
+and 16 shards per root.
+
+Set `GT_LISTED=1` to list an open daemon profile. Listing defaults to off.
+Sealed repositories stay outside the profile. Upgrade readers and seeders
+together for [v2 private key rotation](docs/PRIVATE-SWARMS.md).
 
 ## Docs
 

@@ -128,11 +128,12 @@ pub const SeqStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         const prev = self.map.get(key.*) orelse 0;
-        if (prev >= seq) return; // never let anything lower the level
+        if (prev > seq) return; // claim() already advanced the in-memory value
         try self.map.put(self.alloc, key.*, seq);
         const fs = std.Io.Dir.cwd();
-        const file = try fs.createFile(self.io, self.path, .{ .truncate = true });
-        defer file.close(self.io);
+        var tmp = try fs.createFileAtomic(self.io, self.path, .{ .replace = true, .permissions = @enumFromInt(0o600) });
+        defer tmp.deinit(self.io);
+        const file = tmp.file;
         var out_buf: [4096]u8 = undefined;
         var writer = file.writer(self.io, &out_buf);
         var it = self.map.iterator();
@@ -144,6 +145,8 @@ pub const SeqStore = struct {
             try writer.interface.writeAll(line);
         }
         try writer.interface.flush();
+        try file.sync(self.io);
+        try tmp.replace(self.io);
     }
 };
 
@@ -158,12 +161,14 @@ fn encodeShardValue(
     shard_index: u32,
     next_hex: ?*const [hex_len]u8,
     page: []const bencode.KV,
+    listed: bool,
 ) bencode.EncodeError!bencode.Value {
     const shard_key = @constCast("shard");
     const repos_key = @constCast("repositories");
     var kvs: std.ArrayList(bencode.KV) = .empty;
     try kvs.append(arena, .{ .key = shard_key, .val = .{ .int = shard_index } });
     try kvs.append(arena, .{ .key = repos_key, .val = .{ .dict = try arena.dupe(bencode.KV, page) } });
+    if (listed and shard_index == 0) try kvs.append(arena, .{ .key = "listed", .val = .{ .int = 1 } });
     if (next_hex) |n| {
         try kvs.append(arena, .{ .key = @constCast("next"), .val = .{ .str = try arena.dupe(u8, n) } });
     }
@@ -194,6 +199,19 @@ pub fn publishProfile(
     seq_ctx: ?*anyopaque,
     record_seq: *const fn (key: *const [20]u8, seq: u64, ctx: ?*anyopaque) void,
 ) Error!PublishResult {
+    return publishProfileWithVisibility(node, identity, allocator, repos, next_seq, seq_ctx, record_seq, false);
+}
+
+pub fn publishProfileWithVisibility(
+    node: *dht_mod.Dht,
+    identity: anytype,
+    allocator: std.mem.Allocator,
+    repos: []const RepoEntry,
+    next_seq: *const fn (key: *const [20]u8, ctx: ?*anyopaque) u64,
+    seq_ctx: ?*anyopaque,
+    record_seq: *const fn (key: *const [20]u8, seq: u64, ctx: ?*anyopaque) void,
+    listed: bool,
+) Error!PublishResult {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -222,7 +240,7 @@ pub fn publishProfile(
         var end = start;
         while (end < entries.items.len) {
             end += 1;
-            const page_val = try encodeShardValue(arena, 0, null, entries.items[start..end]);
+            const page_val = try encodeShardValue(arena, 0, null, entries.items[start..end], listed);
             const bytes = try bencode.encode(arena, page_val, false);
             if (bytes.len > bep44.shard_value_max) {
                 end -= 1;
@@ -250,7 +268,7 @@ pub fn publishProfile(
             hex.encodeBytes20(&next_chars, &next_k);
             next_hex = next_chars;
         }
-        const value = try encodeShardValue(arena, @intCast(i), if (next_hex) |n| &n else null, page);
+        const value = try encodeShardValue(arena, @intCast(i), if (next_hex) |n| &n else null, page, listed);
 
         const shard: u32 = @intCast(i);
         const bytes = try bencode.encode(arena, value, false);
@@ -285,6 +303,16 @@ pub fn fetchProfile(
     root_key: *const [20]u8,
     max_pages: usize,
 ) ![]bencode.KV {
+    return fetchProfileWithVisibility(node, allocator, root_key, max_pages, false);
+}
+
+pub fn fetchProfileWithVisibility(
+    node: *dht_mod.Dht,
+    allocator: std.mem.Allocator,
+    root_key: *const [20]u8,
+    max_pages: usize,
+    require_listing: bool,
+) ![]bencode.KV {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -298,6 +326,10 @@ pub fn fetchProfile(
         const parsed = bencode.decode(arena, item.v) catch break;
         const shard_val = dictGet(parsed, "shard") orelse break;
         if (shard_val != .int or shard_val.int != page) break;
+        if (require_listing and page == 0) {
+            const listed = dictGet(parsed, "listed") orelse return error.Unlisted;
+            if (listed != .int or listed.int != 1) return error.Unlisted;
+        }
         const repos = dictGet(parsed, "repositories") orelse break;
         if (repos != .dict) break;
         // Merge: earlier pages win on duplicate repo names. The decode
@@ -317,6 +349,7 @@ pub fn fetchProfile(
                 var refs_copy: std.ArrayList(bencode.KV) = .empty;
                 if (kv.val == .dict) {
                     for (kv.val.dict) |ref_kv| {
+                        if (ref_kv.val != .str) return error.CorruptPeerValue;
                         try refs_copy.append(arena, .{
                             .key = try arena.dupe(u8, ref_kv.key),
                             .val = .{ .str = try arena.dupe(u8, ref_kv.val.str) },
@@ -462,6 +495,9 @@ test "two nodes: sharded profile publish, fetch, and seq persistence" {
         alloc.free(result.seqs);
     }
     try testing.expect(result.seqs.len > 1); // genuinely sharded
+
+    // A hint alone cannot turn a link-only publisher into a listing.
+    try testing.expectError(error.Unlisted, fetchProfileWithVisibility(&node_b, alloc, &result.root_key, 1, true));
 
     // The fetcher resolves the chain and sees all repos in order.
     const merged = try fetchProfile(&node_b, alloc, &result.root_key, max_shard_pages);

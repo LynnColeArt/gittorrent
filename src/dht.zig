@@ -145,8 +145,13 @@ pub const StoredMutable = struct {
     sig: [bep44.sig_len]u8,
 };
 
+// A bounded get_peers walk collects opt-in profile hints. Names and
+// search terms stay off the wire. Only signed profiles supply results.
+pub const catalog_target: NodeId = "gittorrent:public:v1".*;
+
 /// A node that answered `get_peers` and left a reusable announce token.
 pub const Responder = struct {
+    profile: ?NodeId = null,
     addr: Addr,
     id: NodeId,
     token: Token,
@@ -161,6 +166,7 @@ pub const GetPeersResult = struct {
 
 /// Candidate for the iterative lookup.
 pub const Candidate = struct {
+    profile: ?NodeId = null,
     addr: Addr,
     id: NodeId,
     token: Token = undefined,
@@ -200,6 +206,8 @@ const QueryError = MsgError || bencode.EncodeError || bep44.AuthError;
 pub var trace_on: bool = false;
 
 pub const Dht = struct {
+    listed_profile: ?NodeId = null,
+
     alloc: std.mem.Allocator,
     io: Io,
     cfg: Config,
@@ -227,6 +235,12 @@ pub const Dht = struct {
     pending: std.AutoHashMapUnmanaged(u16, *Pending) = .empty,
     mutable: std.AutoHashMapUnmanaged(NodeId, StoredMutable) = .empty,
     tid: u16 = 0,
+
+    pub fn listProfile(self: *Dht, root: ?NodeId) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.listed_profile = root;
+    }
 
     pub fn init(alloc: std.mem.Allocator, io: Io, bind: net.IpAddress, cfg: Config) !Dht {
         const socket = try net.IpAddress.bind(&bind, io, .{ .mode = .dgram });
@@ -472,7 +486,10 @@ pub const Dht = struct {
                     nodes = try compactNodes(arena, withoutSelf(near[0..n], from));
                 }
             }
-            const r = try getPeersReply(arena, self.id, token, vals, nodes);
+            self.mu.lockUncancelable(self.io);
+            const hint = if (std.mem.eql(u8, &infohash, &catalog_target)) self.listed_profile else null;
+            self.mu.unlock(self.io);
+            const r = try getPeersReply(arena, self.id, token, vals, nodes, hint);
             try appendResponse(arena, &out, tid, r);
         } else if (std.mem.eql(u8, method, "announce_peer")) {
             try self.handleAnnounce(arena, from, args, tid, &out);
@@ -896,6 +913,9 @@ pub const Dht = struct {
 
                 const their_id = nodeIdOf(resp) catch continue;
 
+                if (dictStr(resp, "gt_profile")) |hint| {
+                    if (hint.len == 20) cands.items[o.cand].profile = hint[0..20].*;
+                }
                 cands.items[o.cand].id = their_id;
                 self.insertNode(.{ .id = their_id, .addr = cands.items[o.cand].addr, .last_seen_ms = nowMs(self.io) });
 
@@ -942,7 +962,7 @@ pub const Dht = struct {
         errdefer responders.deinit(self.alloc);
         for (cands.items) |c| {
             if (c.has_token) {
-                try responders.append(self.alloc, .{ .addr = c.addr, .id = c.id, .token = c.token });
+                try responders.append(self.alloc, .{ .addr = c.addr, .id = c.id, .token = c.token, .profile = c.profile });
             }
         }
         const peers_out = try self.alloc.dupe(PeerEntry, peers.items);
@@ -1741,12 +1761,14 @@ fn getPeersReply(
     token: Token,
     values: []const bencode.Value,
     nodes: []const u8,
+    hint: ?NodeId,
 ) bencode.EncodeError!bencode.Value {
     const id_slice = try arena.dupe(u8, &id);
     const token_slice = try arena.dupe(u8, &token);
     var kvs: std.ArrayList(bencode.KV) = .empty;
     try kvs.append(arena, .{ .key = "id", .val = .{ .str = id_slice } });
     try kvs.append(arena, .{ .key = "token", .val = .{ .str = token_slice } });
+    if (hint) |root| try kvs.append(arena, .{ .key = "gt_profile", .val = .{ .str = try arena.dupe(u8, &root) } });
     if (values.len > 0) {
         try kvs.append(arena, .{ .key = "values", .val = .{ .list = values } });
     } else {

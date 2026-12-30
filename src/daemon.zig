@@ -37,6 +37,7 @@ const privacy = @import("privacy.zig");
 pub const Options = struct {
     root: []const u8,
     only_repo: ?[]const u8 = null,
+    listed: bool = false,
     dht_port: u16 = 0,
     /// Extra rescan diagnostics (binary sets it from GT_RESCAN_TRACE).
     rescan_trace: bool = false,
@@ -82,7 +83,7 @@ pub const Repo = struct {
 pub const PrivateEntry = struct {
     /// Owned repository directory.
     repo_dir: []u8,
-    /// The capability secret S — and everything derives from it here.
+    /// The capability identifies the swarm independently of membership.
     secret: [privacy.secret_len]u8,
     /// SHA-1("gittorrent/rendezvous" || S): announce target + the
     /// peer-wire handshake infohash of the swarm.
@@ -92,13 +93,10 @@ pub const PrivateEntry = struct {
     /// The keeper identity: signs the keyring item.
     keeper_seed: [32]u8,
     keeper_item_key: [20]u8,
-    /// Current content key (generation, per docs/PRIVATE-SWARMS.md).
-    generation: u32 = 1,
-    content_key: [32]u8,
-    /// Keyring state: last published seq and the shares mtime it was
-    /// built from (the republish gate).
-    keyring_seq: u64 = 0,
-    shares_ns: i96 = 0,
+    // Each published snapshot gets an independently random content key.
+    generation: u32 = 0,
+    content_key: [32]u8 = @splat(0),
+    snapshot: ?[32]u8 = null,
     // Serve state (built on demand, all owned):
     pack_path: ?[]u8 = null,
     /// The sealed torrentMeta frame (flag 0x01 + ciphertext + tag).
@@ -117,6 +115,7 @@ pub fn freePrivateEntry(d: *Daemon, entry: *PrivateEntry) void {
     if (entry.sealed_meta) |m| d.alloc.free(m);
     if (entry.plain_meta) |*m| m.free(d.alloc);
     d.alloc.free(entry.repo_dir);
+    std.crypto.secureZero(u8, &entry.content_key);
     d.alloc.destroy(entry);
 }
 
@@ -405,11 +404,6 @@ fn sharesFileFor(d: *Daemon, repo_dir: []const u8, buf: []u8) ?[]const u8 {
     return inner;
 }
 
-fn statMtimeNs(d: *Daemon, path: []const u8) i96 {
-    const st = Dir.cwd().statFile(d.io, path, .{}) catch return 0;
-    return st.mtime.nanoseconds;
-}
-
 /// Repo directories that carry the capability marker.
 fn privateRepoDirs(d: *Daemon, out: *std.ArrayList([]u8)) !void {
     const fs = Dir.cwd();
@@ -487,7 +481,9 @@ fn joinName(d: *Daemon, base: []const u8, sub: []const u8) ![]const u8 {
 pub fn privateCountOf(d: *Daemon) usize {
     var n: usize = 0;
     var it = d.private_repos.iterator();
-    while (it.next()) |_| n += 1;
+    while (it.next()) |entry| {
+        if (entry.value_ptr.*.snapshot != null) n += 1;
+    }
     return n;
 }
 
@@ -498,7 +494,7 @@ pub fn privateCount(self: *Daemon) usize {
         return n;
     }
 
-    var rescan_trace = false;
+var rescan_trace = false;
 
 pub fn setRescanTrace(value: bool) void {
     rescan_trace = value;
@@ -614,8 +610,10 @@ pub fn scanAndAnnounceOpt(d: *Daemon, publish_items: bool) !usize {
 
     if (!publish_items) return announced_n;
     rescanTrace(d.io, "publishing profile entries {d}", .{profile_repos.items.len});
+    if (profile_repos.items.len == 0) d.dht.listProfile(null);
     if (profile_repos.items.len > 0) {
-        const result = try profile_mod.publishProfile(&d.dht, d.opts.identity, d.alloc, profile_repos.items, &seqNext, @ptrCast(d.opts.seq_store), &seqRecord);
+        const result = try profile_mod.publishProfileWithVisibility(&d.dht, d.opts.identity, d.alloc, profile_repos.items, &seqNext, @ptrCast(d.opts.seq_store), &seqRecord, d.opts.listed);
+        if (d.opts.listed) d.dht.listProfile(result.root_key);
         defer d.alloc.free(result.shard_keys);
         defer d.alloc.free(result.seqs);
         // putItem already kept local copies of every shard (the
@@ -641,7 +639,7 @@ pub fn scanAndAnnounceOpt(d: *Daemon, publish_items: bool) !usize {
             defer d.alloc.free(actor_result.shard_keys);
             defer d.alloc.free(actor_result.seqs);
             hex.encodeBytes20(&d.actor_key_hex, &actor_result.root_key);
-        d.actor_published = true;
+            d.actor_published = true;
         }
     }
 
@@ -750,7 +748,6 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
     const wire_mac = privacy.wireMac(&secret);
     const keeper_seed = privacy.keeperSeed(&secret);
     const keeper_item_key = privacy.keeperItemKey(&keeper_seed);
-    const content_key = try privacy.contentKey(&secret, 1); // generation 1 here
 
     // Insert or refresh the entry (under mu; the serve threads read it).
     var pe: *PrivateEntry = undefined;
@@ -759,13 +756,8 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
         defer d.mu.unlock(d.io);
         if (d.private_repos.get(rend)) |existing| {
             pe = existing;
-            // Refresh the entry: a new ref list (issues pushed after the
-            // window opened) must rebuild the pack + metainfo bundle, and a
-            // rotated shares list must re-derive the keyring state. The
-            // on-demand build repopulates everything from disk.
-            privateDropBundle(d, pe);
         } else {
-            pe = try addPrivateEntry(d, repo_dir, secret, rend, wire_mac, keeper_seed, keeper_item_key, content_key);
+            pe = try addPrivateEntry(d, repo_dir, secret, rend, wire_mac, keeper_seed, keeper_item_key);
             d.private_repos.put(d.alloc, pe.rendezvous, pe) catch {
                 freePrivateEntry(d, pe);
                 return error.OutOfMemory;
@@ -779,9 +771,6 @@ pub fn handlePrivateRepo(d: *Daemon, repo_dir: []const u8) !void {
     _ = d.dht.announcePeer(rend, ownPeerPortOf(d)) catch 0;
 
     rescanTrace(d.io, "private announce done", .{});
-    // R3 keyring gate: publish when the shares file mtime changed or
-    // nothing was published yet (covers the zero-members item).
-    // Only item-publishing scans reach this path, including startup.
     try keyringPublish(d, pe);
     rescanTrace(d.io, "keyring publish done", .{});
 }
@@ -815,7 +804,6 @@ fn addPrivateEntry(
     wire_mac: [32]u8,
     keeper_seed: [32]u8,
     keeper_item_key: [20]u8,
-    content_key: [32]u8,
 ) !*PrivateEntry {
     const pe = try d.alloc.create(PrivateEntry);
     errdefer d.alloc.destroy(pe);
@@ -826,7 +814,6 @@ fn addPrivateEntry(
         .wire_mac = wire_mac,
         .keeper_seed = keeper_seed,
         .keeper_item_key = keeper_item_key,
-        .content_key = content_key,
     };
     return pe;
 }
@@ -860,39 +847,56 @@ fn loadShares(d: *Daemon, repo_dir: []const u8, arena: std.mem.Allocator) ![]con
     return privacy.parseShares(arena, bytes) catch &.{};
 }
 
-/// Publishes the keyring item (R3) when needed: value =
-/// `{"version","generation","wrapped":[...],"rotated"}` signed by the
-/// keeper identity, stored at sha1(pubkey(keeper_seed)) with
-/// sequences from the per-namespace SeqStore. The wraps are fresh per
-/// publish (new ephemerals, never derived from the capability).
+// Hash the actual membership and ref contents. An atomic replacement
+// can keep both the same file size and the same timestamp.
+fn snapshotId(refs: []const packdriver.Ref, members: []const [32]u8) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(std.mem.sliceAsBytes(members));
+    hash.update(&.{0});
+    for (refs) |ref| {
+        hash.update(ref.name);
+        hash.update(&.{0});
+        hash.update(ref.sha_hex);
+        hash.update(&.{0});
+    }
+    return hash.finalResult();
+}
+
+// Serialize membership changes with pack creation. Invalidate the old
+// bundle before attempting publication. Failed publication stays closed.
 fn keyringPublish(d: *Daemon, pe: *PrivateEntry) !void {
+    d.build_mu.lockUncancelable(d.io);
+    defer d.build_mu.unlock(d.io);
     var arena_state = std.heap.ArenaAllocator.init(d.alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    // The gate: mtime of the shares file (0 when absent; then zero
-    // members, and the item publishes with an empty wraps list so a
-    // first member can start immediately).
-    var buf: [1024]u8 = undefined;
-    var mtime_ns: i96 = 0;
-    const shares_path = sharesFileFor(d, pe.repo_dir, &buf);
-    if (shares_path) |p| mtime_ns = statMtimeNs(d, p);
-
-    {
-        d.mu.lockUncancelable(d.io);
-        defer d.mu.unlock(d.io);
-        if (pe.keyring_seq != 0 and pe.shares_ns == mtime_ns) return;
-    }
-
+    // Capture refs before membership so a removal cannot grant the old
+    // list access to a later commit.
+    const refs = try packdriver.lsRemote(arena, d.io, pe.repo_dir, ".");
     const members = try loadShares(d, pe.repo_dir, arena);
-    const wraps = try privacy.wrapKey(arena, d.io, &pe.content_key, members);
-    const rotated = try iso8601Timestamp(arena, d.io);
-    const value = try privacy.encodeKeyringValue(arena, pe.generation, wraps, rotated);
-    const keeper = privacy.keeperKeyPair(&pe.keeper_seed);
-    const pub_bytes = keeper.public_key.toBytes();
+    const snapshot = snapshotId(refs, members);
+    if (pe.snapshot) |previous| {
+        if (std.mem.eql(u8, &previous, &snapshot)) return;
+    }
+    d.mu.lockUncancelable(d.io);
+    privateDropBundle(d, pe);
+    pe.snapshot = null;
+    std.crypto.secureZero(u8, &pe.content_key);
+    d.mu.unlock(d.io);
 
     const seq_store = d.opts.keyring_seq_store orelse d.opts.seq_store;
     const seq = seq_store.claim(&pe.keeper_item_key);
+    const generation = std.math.cast(u32, seq) orelse return error.GenerationOverflow;
+    var key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key);
+    try d.io.randomSecure(&key);
+    const wraps = try privacy.wrapKey(arena, d.io, &key, members);
+    const rotated = try iso8601Timestamp(arena, d.io);
+    const value = try privacy.encodeKeyringValue(arena, generation, wraps, rotated);
+    const keeper = privacy.keeperKeyPair(&pe.keeper_seed);
+    const pub_bytes = keeper.public_key.toBytes();
+
+    try seq_store.record(&pe.keeper_item_key, seq);
     var scratch: [privacy.keyring_value_max + 32]u8 = undefined;
     const sig = try bep44.signSeqValue(&keeper, seq, value, &scratch);
     _ = d.dht.putItem(&pub_bytes, seq, value, &sig) catch |e| {
@@ -903,18 +907,18 @@ fn keyringPublish(d: *Daemon, pe: *PrivateEntry) !void {
         Io.File.writeStreamingAll(Io.File.stderr(), d.io, msg) catch {};
         return e;
     };
-    seq_store.record(&pe.keeper_item_key, seq) catch {};
     {
         d.mu.lockUncancelable(d.io);
         defer d.mu.unlock(d.io);
-        pe.keyring_seq = seq;
-        pe.shares_ns = mtime_ns;
+        pe.content_key = key;
+        pe.generation = generation;
+        pe.snapshot = snapshot;
     }
 }
 
 /// RFC 3339 / ISO-8601 UTC timestamp for the `rotated` field.
 fn iso8601Timestamp(arena: std.mem.Allocator, io: Io) ![]const u8 {
-    const secs = Io.Timestamp.now(io, .awake).toSeconds();
+    const secs = Io.Timestamp.now(io, .real).toSeconds();
     const days: i64 = @divFloor(secs, 86_400);
     const day_secs: u32 = @intCast(secs - days * 86_400);
     const ed = std.time.epoch.EpochDay{ .day = @intCast(@max(days, 0)) };
@@ -1303,37 +1307,37 @@ fn ensurePrivatePack(d: *Daemon, pe: *PrivateEntry) bool {
         defer d.mu.unlock(d.io);
         if (pe.sealed_meta != null) return true;
     }
-    return buildPrivatePack(d, pe);
+    const published = pe.snapshot orelse return false;
+    var arena = std.heap.ArenaAllocator.init(d.alloc);
+    defer arena.deinit();
+    const refs = packdriver.lsRemote(arena.allocator(), d.io, pe.repo_dir, ".") catch return false;
+    const members = loadShares(d, pe.repo_dir, arena.allocator()) catch return false;
+    const current = snapshotId(refs, members);
+    if (!std.mem.eql(u8, &published, &current)) return false;
+    return buildPrivatePack(d, pe, refs);
 }
 
-fn buildPrivatePack(d: *Daemon, pe: *PrivateEntry) bool {
+fn buildPrivatePack(d: *Daemon, pe: *PrivateEntry, ls_refs: []const packdriver.Ref) bool {
     const fs = Dir.cwd();
     var rend_hex: [40]u8 = undefined;
     hex.encodeBytes20(&rend_hex, &pe.rendezvous);
     const path = std.fmt.allocPrint(d.alloc, "{s}/gt-priv-{s}.pack", .{ d.opts.pack_cache_dir, rend_hex }) catch return false;
-    errdefer {
+    var installed = false;
+    defer if (!installed) {
         fs.deleteFile(d.io, path) catch {};
         d.alloc.free(path);
-    }
+    };
+    // Pack only the exact IDs checked above, even if a ref advances now.
+    const wants = d.alloc.alloc([]const u8, ls_refs.len) catch return false;
+    defer d.alloc.free(wants);
+    for (ls_refs, wants) |ref, *want| want.* = ref.sha_hex;
     {
-        const f = fs.createFile(d.io, path, .{ .truncate = true }) catch return false;
+        const f = fs.createFile(d.io, path, .{ .truncate = true, .permissions = @enumFromInt(0o600) }) catch return false;
         defer f.close(d.io);
-        packdriver.packAllToFile(d.io, pe.repo_dir, f) catch return false;
+        packdriver.packToFileMulti(d.io, pe.repo_dir, wants, f) catch return false;
     }
     const total_len = totalLenOf(d, path);
     if (total_len == 0) return false;
-
-    // Refs travel INSIDE the metainfo (sealed to members) in canonical
-    // name order; nothing ref-shaped ever reaches the DHT for a private
-    // repo.
-    const ls_refs = packdriver.lsRemote(d.alloc, d.io, pe.repo_dir, ".") catch return false;
-    defer {
-        for (ls_refs) |r| {
-            d.alloc.free(r.name);
-            d.alloc.free(r.sha_hex);
-        }
-        d.alloc.free(ls_refs);
-    }
     // profile.RefEntry form for the metainfo builder (both fields
     // copied, so the metainfo does not alias the ls-remote names).
     const refs = d.alloc.alloc(profile_mod.RefEntry, ls_refs.len) catch return false;
@@ -1349,27 +1353,11 @@ fn buildPrivatePack(d: *Daemon, pe: *PrivateEntry) bool {
         const name = std.fmt.bufPrint(&name_buf, "{s}.pack", .{basename(pe.repo_dir)}) catch "history.pack";
         break :blk metainfo_mod.buildPrivateFromFile(d.alloc, d.io, name, f, total_len, metainfo_mod.pieceLenFor(total_len), refs) catch return false;
     };
-    errdefer meta.free(d.alloc);
+    defer if (!installed) meta.free(d.alloc);
     const sealed = privacy.sealMeta(d.alloc, meta.info_bencoded, &pe.content_key) catch return false;
-    errdefer d.alloc.free(sealed);
-
-    // The private pack torrent is a REAL torrent on the DHT too — but
-    // only at the swarm's rendezvous (already announced at the gate);
-    // no pack infohash is announced, no sha, nothing extra. (The
-    // announcePeer below is intentionally omitted: the rendezvous
-    // carries the swarm, per docs/PRIVATE-SWARMS.md.)
-
     d.mu.lockUncancelable(d.io);
     defer d.mu.unlock(d.io);
-    if (pe.sealed_meta != null) {
-        // Built concurrently under build_mu; the entry already holds
-        // identical bytes (the build is deterministic), so keep the
-        // installed copy and free this one.
-        d.alloc.free(sealed);
-        meta.free(d.alloc);
-        d.alloc.free(path);
-        return true;
-    }
+    installed = true;
     pe.plain_meta = meta;
     pe.plain_total = total_len;
     pe.pack_path = path;
@@ -1627,7 +1615,7 @@ fn gitRepoFixture(alloc: std.mem.Allocator, io: Io, root: []const u8, name: []co
 }
 
 // The capability seam: a private repo announces its rendezvous and
-// publishes the gen-1 keyring (member wraps decrypt to the derived
+// publishes the gen-1 keyring (member wraps decrypt to the random
 // content key), announces no commit sha, enters no profile, and a
 // repo with BOTH markers is refused outright.
 test "capability repo: rendezvous announce, gen-1 keyring, no sha, conflict refused" {
@@ -1745,7 +1733,7 @@ test "capability repo: rendezvous announce, gen-1 keyring, no sha, conflict refu
     try testing.expectEqual(@as(usize, 1), d.announced.count());
 
     // R3: the keyring item is where derivation puts it, at generation
-    // 1, and the member unwrap recovers the derived content key.
+    // 1, and the member unwrap recovers the random content key.
     const keeper_seed = privacy.keeperSeed(&secret);
     const item_key = privacy.keeperItemKey(&keeper_seed);
     const item = (try d.dht.getItem(&item_key)) orelse return error.TestUnexpectedResult;
@@ -1759,11 +1747,43 @@ test "capability repo: rendezvous announce, gen-1 keyring, no sha, conflict refu
     try testing.expectEqual(@as(usize, 1), payload.wraps.len); // exactly the listed member
     const member = try privacy.x25519FromEd25519Seed(&[_]u8{0x77} ** 32);
     const recovered = try privacy.unwrapKey(payload.wraps, &member.secret_key);
-    try testing.expectEqualSlices(u8, &try privacy.contentKey(&secret, 1), &recovered);
+    try testing.expectEqualSlices(u8, &pe.?.content_key, &recovered);
 
     // A fixed non-member fails closed on the published item.
     const outsider = try privacy.x25519FromEd25519Seed(&[_]u8{0x99} ** 32);
     try testing.expectError(error.NoWrapOpens, privacy.unwrapKey(payload.wraps, &outsider.secret_key));
+
+    // Retain the old key as a real prior reader would. The replacement
+    // member alone must receive the new key, even on an immediate rescan.
+    try testing.expect(ensurePrivatePack(&d, pe.?));
+    const shares = try std.fmt.bufPrint(&dir_buf, "{s}/priv/.git/gittorrent-shares", .{root});
+    {
+        const f = try fs.createFile(io, shares, .{ .truncate = true });
+        defer f.close(io);
+        var line: [privacy.share_line_len]u8 = undefined;
+        privacy.shareLine(&line, &outsider.public_key);
+        try f.writeStreamingAll(io, &line);
+    }
+    _ = try scanAndAnnounce(&d);
+    const next = (try d.dht.getItem(&item_key)) orelse return error.TestUnexpectedResult;
+    defer bep44.freeItem(next, d.dht.alloc);
+    const updated = try privacy.parseKeyringValue(arena_state.allocator(), next.v);
+    try testing.expect(updated.generation > payload.generation);
+    try testing.expectError(error.NoWrapOpens, privacy.unwrapKey(updated.wraps, &member.secret_key));
+    const current = try privacy.unwrapKey(updated.wraps, &outsider.secret_key);
+    try testing.expect(!std.mem.eql(u8, &current, &recovered));
+    try testing.expect(ensurePrivatePack(&d, pe.?));
+    const frame = pe.?.sealed_meta.?;
+    try testing.expectError(error.AuthenticationFailed, privacy.openMetaFrame(arena_state.allocator(), frame, &recovered, false));
+    _ = try privacy.openMetaFrame(arena_state.allocator(), frame, &current, false);
+    const plain = "post-removal";
+    var cipher: [plain.len]u8 = undefined;
+    var tag: [privacy.aead_tag_len]u8 = undefined;
+    privacy.sealPiece(&cipher, &tag, plain, &current, updated.generation, 0);
+    var decoded: [plain.len]u8 = undefined;
+    try testing.expectError(error.AuthenticationFailed, privacy.openPiece(&decoded, &cipher, tag, &recovered, updated.generation, 0));
+    try privacy.openPiece(&decoded, &cipher, tag, &current, updated.generation, 0);
+    try testing.expectEqualSlices(u8, plain, &decoded);
 
     // The conflicting repo is in neither map (refused entirely).
     d.mu.lockUncancelable(io);

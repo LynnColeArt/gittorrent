@@ -32,6 +32,7 @@ const usage_text =
     \\                  gt magnet release <user-key> <repo> <tag> [--via host:port]
     \\  magnet-clone    clone a pack torrent by magnet
     \\                  gt magnet-clone <magnet> <target-dir>
+    \\  discover        list public projects or filter by name [QUERY] [--via IP:PORT] [--json]
     \\  project         signed project descriptors (self-identifying
     \\                  projects; ordinary trackers stay ignorant)
     \\                  gt project publish <name> <head-sha> [--pack ref=xt]... [--vis v]
@@ -484,6 +485,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "magnet") or std.mem.eql(u8, cmd, "magnet-clone")) {
         return magnetMain(init, cmd, &args);
     }
+    if (std.mem.eql(u8, cmd, "discover")) return @import("discover.zig").run(init, &args);
     if (std.mem.eql(u8, cmd, "project")) {
         return projectMain(init, &args);
     }

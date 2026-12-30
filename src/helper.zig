@@ -291,9 +291,8 @@ fn loadMemberKey(io: Io, path: []const u8) HelperError![32]u8 {
 
 /// Derives the fetch plan from the capability: rendezvous, wire MAC,
 /// keeper item key -> keyring item (signature verified by getItem) ->
-/// unwrap the content key with the member's key. The recovered key is
-/// cross-checked against the capability's own derivation for the
-/// item's generation; any disagreement fails closed.
+/// unwrap the content key with the member's key. Only the member wrap supplies
+/// the content key. The capability is independent of that key.
 fn privatePlanOf(
     node: *dht_mod.Dht,
     arena: std.mem.Allocator,
@@ -306,8 +305,6 @@ fn privatePlanOf(
     defer bep44.freeItem(item, node.alloc);
     const payload = privacy.parseKeyringValue(arena, item.v) catch return error.NoKeyring;
     const recovered = privacy.unwrapKey(payload.wraps, member_secret) catch return error.NoMembership;
-    const derived = privacy.contentKey(&pu.secret, payload.generation) catch return error.NoKeyring;
-    if (!std.mem.eql(u8, &derived, &recovered)) return error.NoKeyring;
     return .{
         .content_key = recovered,
         .generation = payload.generation,
@@ -698,11 +695,16 @@ pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootst
     defer alloc.free(bootstrap);
     const n = try alloc.create(dht_mod.Dht);
     errdefer alloc.destroy(n);
-    n.* = try dht_mod.Dht.init(alloc, io, net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) }, .{
+    const local = for (bootstrap) |addr| {
+        if (addr.ip[0] != 127) break false;
+    } else true;
+    const bind = if (local) net.Ip4Address.loopback(0) else net.Ip4Address.unspecified(0);
+    n.* = try dht_mod.Dht.init(alloc, io, net.IpAddress{ .ip4 = bind }, .{
         .rpc_timeout_ms = 2000,
         .recv_drain_ms = 100,
         .rpc_poll_ms = 4,
     });
+    errdefer n.deinit();
     try n.start();
     // A UDP packet can vanish even on loopback: retry the bootstrap a
     // bounded number of times. The node functions regardless (each RPC

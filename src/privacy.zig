@@ -1,16 +1,15 @@
 //! Private swarms (visibility R1–R4): every constant and derivation in
 //! docs/PRIVATE-SWARMS.md lives here — it is the single source of truth
 //! for the milestone. A private repository has no public identifiers:
-//! its entire access-control model is a 32-byte capability secret S
-//! that is its own address. Everything else is derived from S:
+//! a 32-byte capability secret S identifies the swarm. Each recipient
+//! also needs a member key to decrypt the published snapshot.
 //!
 //!   rendezvous    = SHA-1("gittorrent/rendezvous" || S)
 //!                   (DHT announce target + peer-wire handshake infohash)
 //!   keeper seed   = HKDF-SHA256(salt="gittorrent/keyring-v1", ikm=S)
 //!                   (ed25519 seed whose BEP 44 item key
 //!                    SHA-1(pubkey(keeper seed)) stores the keyring)
-//!   content key n = HKDF-SHA256(salt="gittorrent/content-v" || n_be32,
-//!                               ikm=S)  (n starts at 1)
+//!   content key n = independent random 32 bytes per v2 snapshot
 //!   wire MAC      = HKDF-SHA256(salt="gittorrent/wire-mac-v1", ikm=S)
 //!                   (HMAC-SHA256 key for the R4 handshake proof)
 //!   piece nonce   = SHA-512("gittorrent/piece-nonce" || content_key ||
@@ -93,8 +92,7 @@ pub fn keeperPubBytes(keeper_seed: *const [secret_len]u8) [32]u8 {
     return keeperKeyPair(keeper_seed).public_key.toBytes();
 }
 
-/// The XChaCha20-Poly1305 content key for generation `generation`
-/// (`generation` starts at 1; generation 0 is refused).
+/// Legacy v1 fixture derivation only. Publishers generate independent random keys.
 pub fn contentKey(secret: *const [secret_len]u8, generation: u32) error{BadGeneration}![32]u8 {
     if (generation == 0) return error.BadGeneration;
     var salt: [content_salt_prefix.len + 4]u8 = undefined;
@@ -276,7 +274,7 @@ pub fn proofEql(a: *const [32]u8, b: *const [32]u8) bool {
 // Keyring item (R3)
 // ---------------------------------------------------------------------------
 
-pub const keyring_version = "hn/private-keyring/1";
+pub const keyring_version = "hn/private-keyring/2";
 /// The keyring value is a BEP 44 mutable item value: the transport cap
 /// applies long before the contract's 256-wrap logical cap.
 pub const keyring_value_max = 1000;
@@ -436,7 +434,7 @@ pub fn parseKeyringValue(arena: std.mem.Allocator, value: []const u8) KeyringErr
     const dict = bencode.decode(arena, value) catch return error.BadPayload;
     if (dict != .dict) return error.BadPayload;
     const version = strOf(dict, "version") orelse return error.BadVersion;
-    if (!std.mem.eql(u8, version, keyring_version)) return error.BadVersion;
+    if (!std.mem.eql(u8, version, keyring_version) and !std.mem.eql(u8, version, "hn/private-keyring/1")) return error.BadVersion;
     const gen_v = dictGet(dict, "generation") orelse return error.BadGeneration;
     if (gen_v != .int or gen_v.int < 1 or gen_v.int > std.math.maxInt(u32)) return error.BadGeneration;
     const rotated = strOf(dict, "rotated") orelse return error.BadPayload;

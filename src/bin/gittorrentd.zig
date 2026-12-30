@@ -1,6 +1,7 @@
 //! gittorrentd — drop-in replacement for upstream's daemon.
 //!
 //! Environment:
+//!   GT_LISTED        1 opts open repositories into public discovery
 //!   GT_ONLY_REPO     restrict scans to this one directory name under GT_ROOT
 //!   GT_ROOT          where to scan for exported repos (default ".")
 //!   GT_STATE_FILE    sequence numbers file (default ".gt-seqs.txt")
@@ -156,6 +157,7 @@ pub fn main(init: std.process.Init) !void {    const io = init.io;
         .rescan_trace = rescan_trace_opt,
         .root = opt_root,
         .only_repo = map.get("GT_ONLY_REPO"),
+        .listed = std.mem.eql(u8, map.get("GT_LISTED") orelse "", "1"),
         .dht_port = opt_dht_port,
         .peer_port = opt_peer_port,
         .bootstrap = bootstrap,

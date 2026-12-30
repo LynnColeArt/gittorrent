@@ -344,6 +344,7 @@ test "two nodes: project descriptor publish, fetch (cross-node), verify, and seq
 
     const identity = bep44.Identity{ .master_seed = [_]u8{11} ** 32 };
     var store = profile_mod.SeqStore.init(alloc, io, "tmp-project-seqs.txt");
+    defer std.Io.Dir.cwd().deleteFile(io, "tmp-project-seqs.txt") catch {};
     defer store.map.deinit(alloc);
 
     var head1: [40]u8 = [_]u8{'6'} ** 40;
@@ -443,6 +444,7 @@ test "lost local state recovers from the DHT-observed sequence" {
 
     const identity = bep44.Identity{ .master_seed = [_]u8{21} ** 32 };
     var store_a = profile_mod.SeqStore.init(alloc, io, "tmp-lost-seqs.txt");
+    defer std.Io.Dir.cwd().deleteFile(io, "tmp-lost-seqs.txt") catch {};
     defer store_a.map.deinit(alloc);
 
     var head3: [40]u8 = [_]u8{'c'} ** 40;
@@ -464,6 +466,7 @@ test "lost local state recovers from the DHT-observed sequence" {
 
     // The publisher loses its local state entirely (fresh store).
     var store_lost = profile_mod.SeqStore.init(alloc, io, "tmp-lost-seqs-2.txt");
+    defer std.Io.Dir.cwd().deleteFile(io, "tmp-lost-seqs-2.txt") catch {};
     defer store_lost.map.deinit(alloc);
     // Stale backup variant: an old backup claims seq 1 for this key.
     const stale_key = identity.purposeItemKey(purpose_label ++ ":handle-lost");
