@@ -230,11 +230,7 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         }
         const name = positionals.items[1];
         const head_arg = positionals.items[2];
-        if (head_arg.len != 40) return failUsage(io, "head-sha must be 40 hex characters");
-        for (head_arg) |c| {
-            if (!std.ascii.isHex(c)) return failUsage(io, "head-sha must be 40 hex characters");
-        }
-        var head: [40]u8 = head_arg[0..40].*;
+        const head = @import("git_oid.zig").Id.parse(head_arg) catch return failUsage(io, "head-sha must be 40 or 64 hex characters");
 
         // The identity seed must exist: a silent fresh seed would fork
         // the project identity. gittorrentd creates it on first run.
@@ -285,7 +281,7 @@ fn projectMain(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         };
         helper.ensureNode(alloc, io, &slot, bootstrap_raw) catch return error.Io;
         const vis = project_mod.Visibility.parse(vis_arg) orelse return failUsage(io, "--vis must be public|unlisted|private");
-        const res = project_mod.publish(&identity, &store, slot.?, handle, name, &head, packs.items, vis, alloc) catch |e| {
+        const res = project_mod.publish(&identity, &store, slot.?, handle, name, head.text(), packs.items, vis, alloc) catch |e| {
             var b2: [96]u8 = undefined;
             const m2 = std.fmt.bufPrint(&b2, "gt: project publish failed: {any}\n", .{e}) catch "gt: project publish failed\n";
             emit(io, stderr, m2);

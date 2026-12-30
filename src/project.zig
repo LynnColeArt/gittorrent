@@ -18,7 +18,7 @@
 //! authenticity and freshness that a "signature"/"sequence" field
 //! would otherwise fake):
 //!
-//!   {proto: "hubnot-project", ver: 1, name: <str>, head: <40-hex>,
+//!   {proto: "hubnot-project", ver: 1, name: <str>, head: <40- or 64-hex Git object ID>,
 //!    packs: {<refname>: <40-hex infohash>...}, vis: <public|unlisted|private>}
 //!
 //! Trust note (explicit): a valid signature proves the descriptor was
@@ -77,10 +77,11 @@ pub fn encodeValue(
     arena: std.mem.Allocator,
     handle: []const u8,
     name: []const u8,
-    head_hex: *const [40]u8,
+    head_hex: []const u8,
     packs: []const PackRef,
     vis: Visibility,
-) error{OutOfMemory, NestedTooDeep}![]const u8 {
+) error{OutOfMemory, NestedTooDeep, BadDescriptor}![]const u8 {
+    _ = @import("git_oid.zig").format(head_hex) catch return error.BadDescriptor;
     var kvs: std.ArrayList(bencode.KV) = .empty;
     try kvs.append(arena, .{ .key = "proto", .val = .{ .str = proto_name } });
     try kvs.append(arena, .{ .key = "ver", .val = .{ .int = version } });
@@ -117,7 +118,7 @@ pub fn publish(
     node: *dht_mod.Dht,
     handle: []const u8,
     name: []const u8,
-    head_hex: *const [40]u8,
+    head_hex: []const u8,
     packs: []const PackRef,
     vis: Visibility,
     alloc: std.mem.Allocator,
@@ -161,7 +162,7 @@ pub fn publish(
 pub const FetchedDescriptor = struct {
     handle: []const u8, // arena-owned
     name: []const u8, // arena-owned
-    head_hex: [40]u8,
+    head_hex: []const u8, // arena-owned Git object ID
     packs: []PackRef, // arena-owned entries
     vis: Visibility,
     seq: u64,
@@ -184,7 +185,11 @@ pub fn fetch(
     defer bep44.freeItem(item, node.alloc);
     _ = alloc;
 
-    const parsed = bencode.decode(arena, item.v) catch return error.BadDescriptor;
+    return decodeValue(arena, item.v, item.seq, key);
+}
+
+fn decodeValue(arena: std.mem.Allocator, value: []const u8, seq: u64, key: [20]u8) ProjectError!FetchedDescriptor {
+    const parsed = bencode.decode(arena, value) catch return error.BadDescriptor;
     const proto = strOf(parsed, "proto") orelse return error.BadDescriptor;
     if (!std.mem.eql(u8, proto, proto_name)) return error.BadDescriptor;
     const ver = intOf(parsed, "ver") orelse return error.BadDescriptor;
@@ -194,9 +199,8 @@ pub fn fetch(
     const handle = arena.dupe(u8, strOf(parsed, "handle") orelse return error.BadDescriptor) catch return error.OutOfMemory;
     const name = arena.dupe(u8, strOf(parsed, "name") orelse return error.BadDescriptor) catch return error.OutOfMemory;
     const head_raw = strOf(parsed, "head") orelse return error.BadDescriptor;
-    if (head_raw.len != 40) return error.BadDescriptor;
-    var head_hex: [40]u8 = undefined;
-    @memcpy(&head_hex, head_raw);
+    _ = @import("git_oid.zig").format(head_raw) catch return error.BadDescriptor;
+    const head_hex = try arena.dupe(u8, head_raw);
     const vis_raw = strOf(parsed, "vis") orelse return error.BadDescriptor;
     const vis = Visibility.parse(vis_raw) orelse return error.BadDescriptor;
 
@@ -224,7 +228,7 @@ pub fn fetch(
         .head_hex = head_hex,
         .packs = packs.items,
         .vis = vis,
-        .seq = item.seq,
+        .seq = seq,
         .project_hex = out_hex,
     };
 }
@@ -271,50 +275,22 @@ test "descriptor value encode + decode shape" {
     const value = try encodeValue(arena, "stickman", "stickman", &head, &packs, .public);
     try testing.expect(value.len <= 900);
 
-    var fetched = try fetch_test_decode(arena, value);
+    const fetched = try decodeValue(arena, value, 1, @splat(0));
     try testing.expectEqualStrings("stickman", fetched.name);
     try testing.expectEqualSlices(u8, head[0..], fetched.head_hex[0..]);
     try testing.expectEqual(@as(usize, 1), fetched.packs.len);
     try testing.expectEqual(Visibility.public, fetched.vis);
 }
 
-// Test-local decode that bypasses the DHT: getItem's verification is
-// covered by the two-node test; here we exercise the shape parser.
-fn fetch_test_decode(arena: std.mem.Allocator, value: []const u8) !FetchedDescriptor {
-    const parsed = bencode.decode(arena, value) catch return error.BadDescriptor;
-    // Reuse fetch's shape enforcement by temporarily standing in an
-    // item wrapper is overkill here: parse the fields directly.
-    const strOfF = struct {
-        fn go(dv: bencode.Value, key: []const u8) ?[]const u8 {
-            for (dv.dict) |kv| {
-                if (std.mem.eql(u8, kv.key, key) and kv.val == .str) return kv.val.str;
-            }
-            return null;
-        }
-    }.go;
-    var head_hex: [40]u8 = undefined;
-    @memcpy(&head_hex, strOfF(parsed, "head") orelse return error.BadDescriptor);
-    var packs: std.ArrayList(PackRef) = .empty;
-    for (parsed.dict) |kv| {
-        if (std.mem.eql(u8, kv.key, "packs") and kv.val == .dict) {
-            for (kv.val.dict) |pkv| {
-                var ih: [40]u8 = undefined;
-                @memcpy(&ih, pkv.val.str);
-                try packs.append(arena, .{ .refname = pkv.key, .infohash_hex = ih });
-            }
-        }
-    }
-    var vis = Visibility.parse(strOfF(parsed, "vis") orelse return error.BadDescriptor) orelse return error.BadDescriptor;
-    _ = &vis;
-    return .{
-        .handle = strOfF(parsed, "handle") orelse return error.BadDescriptor,
-        .name = strOfF(parsed, "name") orelse return error.BadDescriptor,
-        .head_hex = head_hex,
-        .packs = packs.items,
-        .vis = vis,
-        .seq = 0,
-        .project_hex = undefined,
-    };
+test "project descriptors reject truncated and non-hex Git object IDs" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try testing.expectError(error.BadDescriptor, encodeValue(arena, "a", "a", "abc", &.{}, .public));
+    const value = try encodeValue(arena, "a", "a", "d" ** 64, &.{}, .public);
+    const corrupt = try arena.dupe(u8, value);
+    corrupt[std.mem.indexOf(u8, value, "d" ** 64).?] = 'x';
+    try testing.expectError(error.BadDescriptor, decodeValue(arena, corrupt, 1, @splat(0)));
 }
 
 test "two nodes: project descriptor publish, fetch (cross-node), verify, and sequence monotonicity" {
@@ -348,7 +324,7 @@ test "two nodes: project descriptor publish, fetch (cross-node), verify, and seq
     defer store.map.deinit(alloc);
 
     var head1: [40]u8 = [_]u8{'6'} ** 40;
-    var head2: [40]u8 = [_]u8{'7'} ** 40;
+    var head2: [64]u8 = [_]u8{'7'} ** 64;
     const ih1: [40]u8 = [_]u8{'a'} ** 40;
     const ih2: [40]u8 = [_]u8{'b'} ** 40;
     const packs1 = [_]PackRef{
