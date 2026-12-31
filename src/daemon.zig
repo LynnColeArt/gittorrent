@@ -1274,6 +1274,29 @@ fn reannouncePublish(d: *Daemon) void {
     };
 }
 
+test "reannounce starts before the accept loop is scheduled" {
+    const identity = bep44.Identity{ .master_seed = @splat(5) };
+    var store = profile_mod.SeqStore.init(testing.allocator, testing.io, "unused-seqs");
+    defer store.map.deinit(testing.allocator);
+    var d = try Daemon.init(testing.allocator, testing.io, .{
+        .identity = &identity,
+        .seq_store = &store,
+        .local_only = true,
+        .root = ".",
+    });
+    defer d.deinit();
+    // Hold back serveLoop entirely. No scheduler timing should be required
+    // for the refresh worker to observe a live daemon on its first load.
+    startReannounce(&d);
+    defer {
+        d.running.store(false, .release);
+        if (d.reannounce_thread) |thread| thread.join();
+        if (d.reannounce_thread_io) |*pool| pool.deinit();
+    }
+    try testing.expect(d.reannounce_thread != null);
+    try testing.expect(d.running.load(.acquire));
+}
+
 pub fn startReannounce(d: *Daemon) void {
     if (d.reannounce_ms == 0) return;
     // The re-announce loop gets a PRIVATE Io worker pool: it must never
@@ -1282,7 +1305,10 @@ pub fn startReannounce(d: *Daemon) void {
     // that decay is the failure every peer later sees as an empty swarm).
     const thread_io = std.Io.Threaded.init(d.alloc, .{ .argv0 = .empty });
     d.reannounce_thread_io = thread_io;
-    d.reannounce_thread = std.Thread.spawn(.{}, reannounceLoop, .{d, d.reannounce_thread_io.?.io()}) catch |e| {
+    // The worker may execute its first acquire before spawn returns.
+    // Waiting for serveLoop to mark us running loses every future rescan.
+    d.running.store(true, .release);
+    d.reannounce_thread = std.Thread.spawn(.{}, reannounceLoop, .{ d, d.reannounce_thread_io.?.io() }) catch |e| {
         // A daemon whose re-announce loop failed to start decays silently:
         // stored announces expire, every later peer resolves an empty swarm.
         // Loud refusal beats a window that looks alive while it rots.
@@ -1505,7 +1531,7 @@ const private_drop_delay_ns: u64 = 1_500_000_000;
 /// delays another's handshake, which upstream's serialized loop could
 /// not promise.
 pub fn serveLoop(d: *Daemon) void {
-    d.running.store(true, .release);
+    if (d.reannounce_thread == null) d.running.store(true, .release);
     while (d.running.load(.acquire)) {
         const stream = d.server.accept(d.io) catch {
             if (!d.running.load(.acquire)) return;
