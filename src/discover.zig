@@ -57,7 +57,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         // Hints are untrusted. The signed root itself must opt into listing.
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
         defer scratch.deinit();
-        const repos = profile.fetchProfileWithVisibility(node, scratch.allocator(), &root, 16, true) catch continue;
+        const repos = profile.fetchProfileFrom(node, scratch.allocator(), &root, 16, true, peer.addr) catch continue;
         const publisher = try arena.dupe(u8, &std.fmt.bytesToHex(root, .lower));
         repo: for (repos) |repo| {
             if (!@import("publish.zig").repoNameAllowed(repo.key)) continue;

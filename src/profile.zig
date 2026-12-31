@@ -308,10 +308,10 @@ pub fn fetchProfile(
 
 // An unanswered UDP lookup is not evidence that the publisher removed a
 // repository. Retry just the missing page without replaying the whole walk.
-fn readShard(node: anytype, key: *const [20]u8) !?bep44.VerifiedItem {
+fn readShard(node: anytype, key: *const [20]u8, responder: ?dht_mod.Addr) !?bep44.VerifiedItem {
     for (0..3) |attempt| {
         if (attempt != 0) try node.io.sleep(.fromMilliseconds(125), .awake);
-        if (try node.getItem(key)) |item| return item;
+        if (try node.getItemFrom(key, responder)) |item| return item;
     }
     return null;
 }
@@ -321,8 +321,9 @@ test "missing profile page retries are bounded and preserve the requested key" {
         io: Io = std.testing.io,
         attempts: usize = 0,
         available: bool = true,
-        fn getItem(self: *@This(), key: *const [20]u8) !?bep44.VerifiedItem {
+        fn getItemFrom(self: *@This(), key: *const [20]u8, responder: ?dht_mod.Addr) !?bep44.VerifiedItem {
             try std.testing.expectEqualSlices(u8, &([_]u8{7} ** 20), key);
+            try std.testing.expectEqual(@as(u16, 9999), responder.?.port);
             self.attempts += 1;
             if (!self.available or self.attempts < 3) return null;
             return .{ .pubkey = @splat(0), .sig = @splat(0), .seq = 42, .v = &.{} };
@@ -330,9 +331,9 @@ test "missing profile page retries are bounded and preserve the requested key" {
     };
     var peer: Fake = .{};
     const key = [_]u8{7} ** 20;
-    try std.testing.expectEqual(42, (try readShard(&peer, &key)).?.seq);
+    try std.testing.expectEqual(42, (try readShard(&peer, &key, .{ .ip = .{ 127, 0, 0, 1 }, .port = 9999 })).?.seq);
     peer = .{ .available = false };
-    try std.testing.expect(try readShard(&peer, &key) == null);
+    try std.testing.expect(try readShard(&peer, &key, .{ .ip = .{ 127, 0, 0, 1 }, .port = 9999 }) == null);
     try std.testing.expectEqual(3, peer.attempts);
 }
 
@@ -343,6 +344,17 @@ pub fn fetchProfileWithVisibility(
     max_pages: usize,
     require_listing: bool,
 ) ![]bencode.KV {
+    return fetchProfileFrom(node, allocator, root_key, max_pages, require_listing, null);
+}
+
+pub fn fetchProfileFrom(
+    node: *dht_mod.Dht,
+    allocator: std.mem.Allocator,
+    root_key: *const [20]u8,
+    max_pages: usize,
+    require_listing: bool,
+    responder: ?dht_mod.Addr,
+) ![]bencode.KV {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -351,7 +363,7 @@ pub fn fetchProfileWithVisibility(
     var key: [20]u8 = root_key.*;
     var page: usize = 0;
     while (page < max_pages) : (page += 1) {
-        const item = (try readShard(node, &key)) orelse break;
+        const item = (try readShard(node, &key, responder)) orelse break;
         defer bep44.freeItem(item, node.alloc);
         const parsed = bencode.decode(arena, item.v) catch break;
         const shard_val = dictGet(parsed, "shard") orelse break;
@@ -525,6 +537,16 @@ test "two nodes: sharded profile publish, fetch, and seq persistence" {
         alloc.free(result.seqs);
     }
     try testing.expect(result.seqs.len > 1); // genuinely sharded
+
+    // Reproduce the state after a lost reply removed the publisher from
+    // the reader's routing table. The walk's responder can still serve it.
+    var cold = try dht_mod.Dht.init(alloc, io, .{ .ip4 = net.Ip4Address.loopback(0) }, .{ .read_only = true });
+    defer cold.deinit();
+    try cold.start();
+    try testing.expectEqual(@as(usize, 0), cold.tableSize());
+    const recovered = try fetchProfileFrom(&cold, alloc, &result.root_key, max_shard_pages, false, node_a.self_addr);
+    defer freeMerged(alloc, recovered);
+    try testing.expectEqual(repos.len, recovered.len);
 
     // A hint alone cannot turn a link-only publisher into a listing.
     try testing.expectError(error.Unlisted, fetchProfileWithVisibility(&node_b, alloc, &result.root_key, 1, true));

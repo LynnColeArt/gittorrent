@@ -1489,6 +1489,12 @@ pub const Dht = struct {
     /// target, signature over seq+v), and return the newest verified
     /// item, or null when none verifies. Caller frees via `bep44.freeItem`.
     pub fn getItem(self: *Dht, target: *const [20]u8) RpcError!?bep44.VerifiedItem {
+        return self.getItemFrom(target, null);
+    }
+
+    /// Prefer a responder from this walk even if a previous UDP timeout
+    /// evicted its route. All replies still require normal item verification.
+    pub fn getItemFrom(self: *Dht, target: *const [20]u8, responder: ?Addr) RpcError!?bep44.VerifiedItem {
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1516,11 +1522,17 @@ pub const Dht = struct {
         }
 
         var candidates: std.ArrayList(Addr) = .empty;
+        if (responder) |addr| {
+            if (!addr.eql(self.self_addr)) {
+                try known.put(arena, addr, {});
+                try candidates.append(arena, addr);
+            }
+        }
         {
             const seed = try arena.alloc(RemoteNode, self.cfg.lookup_alpha * 4);
             const n0 = self.closestInto(seed, target.*);
             for (seed[0..n0]) |node| {
-                if (node.addr.eql(self.self_addr)) continue;
+                if (node.addr.eql(self.self_addr) or known.contains(node.addr)) continue;
                 try known.put(arena, node.addr, {});
                 try candidates.append(arena, node.addr);
             }
