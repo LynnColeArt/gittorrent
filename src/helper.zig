@@ -416,7 +416,6 @@ fn fetchPrivateSha(
     fetched.* = true;
 }
 
-
 /// Runs the helper protocol over our own stdio. `argv` is the url the
 /// user cloned (the remote name is irrelevant here). The push path
 /// (T2 slice 2, docs/PUSH-PATH.md) needs `GT_PUSHER_KEY_FILE` — the
@@ -715,16 +714,8 @@ pub fn ensureNode(alloc: std.mem.Allocator, io: Io, slot: *?*dht_mod.Dht, bootst
     });
     errdefer n.deinit();
     try n.start();
-    // A UDP packet can vanish even on loopback: retry the bootstrap a
-    // bounded number of times. The node functions regardless (each RPC
-    // re-resolves), but a warm start keeps profile walks to one hop.
-    if (bootstrap.len > 0) {
-        var attempt: usize = 0;
-        while (attempt < 3) : (attempt += 1) {
-            const reached = try n.bootstrap(bootstrap);
-            if (reached > 0) break;
-        }
-    }
+    // Dht.ping already retries lost datagrams with fresh transaction IDs.
+    if (bootstrap.len > 0) _ = try n.bootstrap(bootstrap);
     slot.* = n;
 }
 
@@ -1013,7 +1004,6 @@ fn runPushBatch(
                     }
                 }
                 writeOut(stdout, io, "\n") catch {};
-
 
                 return;
             },

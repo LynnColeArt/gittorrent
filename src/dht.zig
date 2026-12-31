@@ -749,7 +749,7 @@ pub const Dht = struct {
     ) RpcError!bencode.Value {
         // Retry idempotent reads with fresh transaction IDs. Keep writes
         // single-shot so a lost acknowledgement cannot replay an update.
-        if (std.mem.eql(u8, method, "get") or std.mem.eql(u8, method, "find_node")) {
+        if (std.mem.eql(u8, method, "get") or std.mem.eql(u8, method, "find_node") or std.mem.eql(u8, method, "ping")) {
             for ([_]u64{ 300, 600 }) |wait| {
                 return self.exchange(arena, to, method, args, @min(timeout_ms, wait)) catch |err| switch (err) {
                     error.Timeout => continue,
@@ -1052,10 +1052,9 @@ pub const Dht = struct {
         var ok: usize = 0;
         for (res.responders) |r| {
             const args = try announceArgs(arena, self.id, infohash, port, r.token);
-            const resp = self.rpcCall(arena, r.addr, "announce_peer", args, self.cfg.rpc_timeout_ms) catch |e| {
-                if (e == error.Timeout) self.evictNode(r.addr);
-                continue;
-            };
+            // This peer just answered the lookup. A missing write ACK is
+            // ambiguous. Leave eviction to read retries and maintenance.
+            const resp = self.rpcCall(arena, r.addr, "announce_peer", args, self.cfg.rpc_timeout_ms) catch continue;
             const their_id = nodeIdOf(resp) catch continue;
             self.insertNode(.{ .id = their_id, .addr = r.addr, .last_seen_ms = nowMs(self.io) });
             ok += 1;
@@ -1473,10 +1472,9 @@ pub const Dht = struct {
 
         var ok: usize = 0;
         for (addresses) |addr| {
-            const resp = self.rpcCall(arena, addr, "put", args, self.cfg.rpc_timeout_ms) catch |e| {
-                if (e == error.Timeout) self.evictNode(addr);
-                continue;
-            };
+            // This peer just answered the lookup. A missing write ACK is
+            // ambiguous. Leave eviction to read retries and maintenance.
+            const resp = self.rpcCall(arena, addr, "put", args, self.cfg.rpc_timeout_ms) catch continue;
             const their_id = nodeIdOf(resp) catch continue;
             self.insertNode(.{ .id = their_id, .addr = addr, .last_seen_ms = nowMs(self.io) });
             ok += 1;
@@ -2060,6 +2058,29 @@ test "maintenance sweep evicts a node that stops answering" {
         io.sleep(.{ .nanoseconds = 20 * std.time.ns_per_ms }, .awake) catch {};
     }
     try testing.expectEqual(@as(usize, 0), node_b.tableSize());
+}
+
+test "bootstrap retries a lost first ping and learns the only catalog peer" {
+    const DropFirst = struct {
+        fn serve(peer: *Dht) void {
+            var buffer: [2048]u8 = undefined;
+            const wait: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+            _ = peer.socket.receiveTimeout(peer.io, &buffer, wait) catch return;
+            const second = peer.socket.receiveTimeout(peer.io, &buffer, wait) catch return;
+            peer.handleDatagram(second.from, second.data) catch return;
+        }
+    };
+    const addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(0) };
+    var peer = try Dht.init(testing.allocator, testing.io, addr, .{});
+    defer peer.deinit();
+    var publisher = try Dht.init(testing.allocator, testing.io, addr, .{ .rpc_timeout_ms = 200 });
+    defer publisher.deinit();
+    try publisher.start();
+    const thread = try std.Thread.spawn(.{}, DropFirst.serve, .{&peer});
+    defer thread.join();
+    try testing.expectEqual(@as(usize, 1), try publisher.bootstrap(&.{peer.self_addr}));
+    try testing.expectEqual(@as(usize, 1), publisher.tableSize());
+    try testing.expectEqual(@as(usize, 1), peer.tableSize());
 }
 
 test "two nodes: bootstrap, announce, getPeers" {
